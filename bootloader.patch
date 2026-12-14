@@ -254,11 +254,15 @@ index 3cd7f94ae93377f9932b78a7454d03334cdd74a4..146f1d38fa868a52f7d9dd347ee6c5ee
 @@ -111,0 +236 @@
 +        "msr daifset, #0xf\n"
 diff --git a/arm64-linux-boot/bootloader/src/exception.c b/arm64-linux-boot/bootloader/src/exception.c
-index 8227f19d22bbf2cc240a71ed91ddbc8f5f53895d..e3912030ecf2303a302392d9cd33184251759fd4 100644
+index 8227f19d22bbf2cc240a71ed91ddbc8f5f53895d..b509651edb0942a7c58ee88109173ed38bdb88c0 100644
 --- a/arm64-linux-boot/bootloader/src/exception.c
 +++ b/arm64-linux-boot/bootloader/src/exception.c
 @@ -66,0 +67 @@
 +    case 0x3C: return "brk aarch64";
+@@ -233,2 +234 @@
+-    while (1) {
+-    }
++    while (1) {}
 diff --git a/arm64-linux-boot/bootloader/src/exception_vectors.S b/arm64-linux-boot/bootloader/src/exception_vectors.S
 index 37f70708c833cc8595816ad2d93b7c9e20dc2ff2..094ec21297e64487e42373f32f84abfdea0b2fe0 100644
 --- a/arm64-linux-boot/bootloader/src/exception_vectors.S

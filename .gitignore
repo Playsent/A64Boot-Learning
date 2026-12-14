@@ -1,0 +1,15 @@
+/参考项目-zyc/
+/worktree/
+.vscode/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.o
+*.elf
+*.bin
+*.img
+*.log

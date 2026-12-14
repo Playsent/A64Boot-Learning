@@ -1,0 +1,658 @@
+diff --git a/arm64-linux-boot/bootloader/Makefile b/arm64-linux-boot/bootloader/Makefile
+index 4618d8c743f3b4cbe92c16d371e2a079a498d1b7..b547bea8d9c9e0abf5dc7f1fdda423a685298fc2 100644
+--- a/arm64-linux-boot/bootloader/Makefile
++++ b/arm64-linux-boot/bootloader/Makefile
+@@ -16,4 +16,4 @@
+-CFLAGS := -Wall -Wextra -O2 \
+--ffreestanding -fno-builtin -fno-stack-protector \
+--nostdlib -nostartfiles -mcpu=cortex-a53 \
+--Iinclude -I$(GEN_DIR) -I$(FDT_DIR)
++CFLAGS := -Wall -Wextra -O2 $(EXTRA_CFLAGS) \
++-ffreestanding -fno-builtin -fno-stack-protector -fno-pie \
++-nostdlib -nostartfiles -mcpu=cortex-a53 -mgeneral-regs-only \
++-I$(GEN_DIR) -Iinclude -I$(FDT_DIR)
+@@ -21 +21,2 @@
+-LDFLAGS := -T linker.ld -nostdlib -nostartfiles -Wl,--build-id=none
++LINKER_SCRIPT ?= linker.ld
++LDFLAGS := -T $(LINKER_SCRIPT) -nostdlib -nostartfiles -static -no-pie -Wl,--build-id=none
+@@ -28,0 +30,2 @@
++$(OUT)/exception_vectors.o \
++$(OUT)/exception.o \
+@@ -34,0 +38,2 @@
++$(OUT)/storage.o \
++$(OUT)/sha256.o \
+@@ -42,0 +48,4 @@
++ifneq (,$(findstring -DBOOT_REQUIRE_SIGNATURE,$(EXTRA_CFLAGS)))
++OBJS += $(OUT)/auth.o $(OUT)/monocypher.o $(OUT)/monocypher-ed25519.o
++endif
++
+@@ -44,0 +54,7 @@
++$(OUT)/auth.o: src/auth.c $(GEN_DIR)/boot_public_key.h | $(OUT)
++	$(CC) $(CFLAGS) -c $< -o $@
++$(OUT)/monocypher.o: vendor/monocypher/monocypher.c | $(OUT)
++	$(CC) $(CFLAGS) -c $< -o $@
++$(OUT)/monocypher-ed25519.o: vendor/monocypher/monocypher-ed25519.c | $(OUT)
++	$(CC) $(CFLAGS) -c $< -o $@
++
+@@ -54,0 +71,6 @@
++$(OUT)/exception_vectors.o: src/exception_vectors.S | $(OUT)
++	$(CC) $(CFLAGS) -c $< -o $@
++
++$(OUT)/exception.o: src/exception.c | $(OUT)
++	$(CC) $(CFLAGS) -c $< -o $@
++
+@@ -69,0 +92,6 @@
++$(OUT)/sha256.o: vendor/sha256/sha256.c | $(OUT)
++	$(CC) $(CFLAGS) -c $< -o $@
++
++$(OUT)/storage.o: src/storage.c | $(OUT)
++	$(CC) $(CFLAGS) -c $< -o $@
++
+diff --git a/arm64-linux-boot/bootloader/include/fdt_fixup.h b/arm64-linux-boot/bootloader/include/fdt_fixup.h
+index 2a46392bdd7513826dfa0f1cc3ab125e12772ae0..147365e0b3588cd3904b3ea00f00acda1ac2e822 100644
+--- a/arm64-linux-boot/bootloader/include/fdt_fixup.h
++++ b/arm64-linux-boot/bootloader/include/fdt_fixup.h
+@@ -13,0 +14,3 @@
++int fdt_memory_contains(const void *fdt, uint64_t address, uint64_t size,
++                        uint64_t *bank_base, uint64_t *bank_size);
++
+diff --git a/arm64-linux-boot/bootloader/include/image.h b/arm64-linux-boot/bootloader/include/image.h
+index ac4c6857e55254b981b16f0791473acfd0a8cf36..308ee31803f6585fcc2511a228f09f7c26cce3ba 100644
+--- a/arm64-linux-boot/bootloader/include/image.h
++++ b/arm64-linux-boot/bootloader/include/image.h
+@@ -4,0 +5 @@
++#include "storage.h"
+@@ -23,0 +25,4 @@
++int image_select_location(const uint8_t *, uint64_t, uint64_t *);
++
++int image_validate_arm64(uint64_t address, uint64_t file_size);
++
+@@ -25,0 +31,2 @@
++int bundle_load(const struct image_storage *storage, uint64_t *kernel_entry, uint64_t *kernel_size, uint64_t *initrd_size);
++
+diff --git a/arm64-linux-boot/bootloader/include/platform.h b/arm64-linux-boot/bootloader/include/platform.h
+index 063df54edaf197ddbdfe46093403654335fabeef..5c7ee8171f8f84f338a5432e5373ad20ab0679e5 100644
+--- a/arm64-linux-boot/bootloader/include/platform.h
++++ b/arm64-linux-boot/bootloader/include/platform.h
+@@ -9,0 +10,3 @@
++#define BUNDLE_LOAD_ADDR  0x50000000UL
++#define BUNDLE_MAX_SIZE   0x08000000UL
++
+@@ -11,0 +15 @@
++#define FDT_SOURCE_SIZE    0x00100000UL
+diff --git a/arm64-linux-boot/bootloader/linker.ld b/arm64-linux-boot/bootloader/linker.ld
+index d2d6a9273178be9a2275c89c72b003503a55ac8f..1b7c845f5c4dee6071f8b4df23ed9166b8700a7f 100644
+--- a/arm64-linux-boot/bootloader/linker.ld
++++ b/arm64-linux-boot/bootloader/linker.ld
+@@ -5 +5 @@
+-    . = 0x40080000;
++    . = 0x40100000;
+@@ -16,0 +17 @@
++        __data_start = .;
+@@ -17,0 +19 @@
++        __data_end = .;
+@@ -18,0 +21 @@
++    __data_load_start = LOADADDR(.data);
+@@ -29,0 +33 @@
++    ASSERT(__stack_top <= 0x40380000, "bootloader overlaps image package")
+diff --git a/arm64-linux-boot/bootloader/src/boot.c b/arm64-linux-boot/bootloader/src/boot.c
+index 3cd7f94ae93377f9932b78a7454d03334cdd74a4..146f1d38fa868a52f7d9dd347ee6c5ee5a2070c3 100644
+--- a/arm64-linux-boot/bootloader/src/boot.c
++++ b/arm64-linux-boot/bootloader/src/boot.c
+@@ -2,0 +3 @@
++#include "exception.h"
+@@ -9 +10,45 @@
+-int boot_main(void)
++#if defined(BOOT_AB) && !defined(BOOT_BUNDLE_FLASH)
++#error "BOOT_AB requires BOOT_BUNDLE_FLASH"
++#endif
++
++#ifdef BOOT_TEST_MMU
++static void mmu_test_fail(void)
++{
++    uart_puts("boot: MMU self-test failed\n");
++    for (;;) { __asm__ volatile("wfe"); }
++}
++static uint64_t mmu_test_descriptor(uint64_t va)
++{
++    const uint64_t *l1 = (const uint64_t *)(uintptr_t)mmu_root_table_pa();
++    uint64_t entry = l1[(va >> 30) & 511];
++    if ((entry & 3) != 3) mmu_test_fail();
++    const uint64_t *l2 = (const uint64_t *)(uintptr_t)(entry & 0x0000fffffffff000ULL);
++    return l2[(va >> 21) & 511];
++}
++static void mmu_test_enabled(void)
++{
++    uint64_t mair, sctlr = mmu_read_sctlr();
++    __asm__ volatile("mrs %0, mair_el1" : "=r"(mair));
++    uint64_t ram = mmu_test_descriptor(0x40000000ULL);
++    uint64_t uart = mmu_test_descriptor(0x09000000ULL);
++    uint64_t flash = mmu_test_descriptor(0x04000000ULL);
++    const uint64_t xn = (3ULL << 53), base = 0x0000ffffffe00000ULL;
++    if ((sctlr & 0x1005) != 0x1005 || (mair & 0xffff) != 0xff00 ||
++        (ram & base) != 0x40000000ULL || (ram & 0x71f) != 0x705 || (ram & xn) ||
++        (flash & base) != 0x04000000ULL || (flash & 0x71f) != 0x705 || (flash & xn) ||
++        (uart & base) != 0x09000000ULL || (uart & 0x71f) != 0x601 || (uart & xn) != xn ||
++        mmu_test_descriptor(0x08000000ULL) != 0) mmu_test_fail();
++    volatile uint64_t probe = 0xabc0123456789defULL;
++    if (probe != 0xabc0123456789defULL) mmu_test_fail();
++    uart_puts("boot: MMU attributes and access verified\n");
++}
++static void mmu_test_disabled(void)
++{
++    if (mmu_read_sctlr() & 0x1005) mmu_test_fail();
++    uart_puts("boot: handoff MMU/cache disabled verified\n");
++}
++#endif
++
++static volatile uint64_t data_relocation_probe = 0x123456789abcdef0ULL;
++
++int boot_main(uint64_t entry_el)
+@@ -15,0 +61,2 @@
++    uint64_t initrd_size;
++    uint64_t ram_base, ram_size;
+@@ -16,0 +64 @@
++    uint64_t current_el;
+@@ -18,0 +67,32 @@
++    uart_puts("boot: entry EL    = 0x");
++    uart_put_hex64(entry_el >> 2);
++    uart_puts("\n");
++    __asm__ volatile("mrs %0, CurrentEL" : "=r"(current_el));
++    uart_puts("boot: CurrentEL   = 0x");
++    uart_put_hex64(current_el >> 2);
++    uart_puts("\n");
++    if ((current_el >> 2) != 1) {
++        uart_puts("boot: unsupported exception level; EL1 required\n");
++        for (;;) { __asm__ volatile("wfe"); }
++    }
++    if (data_relocation_probe != 0x123456789abcdef0ULL) {
++        uart_puts("boot: data relocation failed\n");
++        for (;;) { __asm__ volatile("wfe"); }
++    }
++    uart_puts("boot: data relocation ok\n");
++    /* CNT* accesses trap if EL2 failed to grant EL1 physical timer access. */
++    uint64_t freq, before, after;
++    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
++    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(before));
++    for (unsigned i = 0; i < 10000; ++i)
++        __asm__ volatile("nop" ::: "memory");
++    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(after));
++    if (!freq || after <= before) {
++        uart_puts("boot: physical counter failed\n");
++        for (;;) { __asm__ volatile("wfe"); }
++    }
++    uart_puts("boot: EL1 physical counter ok\n");
++    exception_init();
++#ifdef BOOT_TEST_EXCEPTION
++    __asm__ volatile("brk #0");
++#endif
+@@ -34,0 +115,3 @@
++#ifdef BOOT_TEST_MMU
++    mmu_test_enabled();
++#endif
+@@ -41 +124,37 @@
+-    rc = image_validate(BOOT_IMAGE_ADDR, &kernel_entry, &kernel_size);
++    /* Require the full fixed working window to be backed by one DT memory bank. */
++    rc = fdt_memory_contains((const void *)FDT_LOAD_ADDR, 0x40000000ULL,
++                             BUNDLE_LOAD_ADDR + BUNDLE_MAX_SIZE - 0x40000000ULL,
++                             &ram_base, &ram_size);
++    if (rc != 0) {
++        uart_puts("boot: FDT memory layout invalid\n");
++        while (1) { }
++    }
++    uart_puts("boot: RAM base    = 0x");
++    uart_put_hex64(ram_base);
++    uart_puts(" size = 0x");
++    uart_put_hex64(ram_size);
++    uart_puts("\n");
++
++    kernel_entry = KERNEL_LOAD_ADDR;
++#ifdef BOOT_BUNDLE_FLASH
++#ifdef BOOT_AB
++    struct image_storage storage = { 0x04000000ULL, 0x02000000ULL };
++#else
++    struct image_storage storage = { 0x04000000ULL, 0x04000000ULL };
++#endif
++    uart_puts("boot: bundle backend flash\n");
++#else
++    struct image_storage storage = { BUNDLE_LOAD_ADDR, BUNDLE_MAX_SIZE };
++    uart_puts("boot: bundle backend ram\n");
++#endif
++    rc = bundle_load(&storage, &kernel_entry, &kernel_size, &initrd_size);
++#if defined(BOOT_AB) && defined(BOOT_BUNDLE_FLASH)
++    if (rc != 0) {
++        uart_puts("boot: slot A invalid; try slot B\n");
++        storage.base = 0x06000000ULL;
++        rc = bundle_load(&storage, &kernel_entry, &kernel_size, &initrd_size);
++        if (!rc) uart_puts("boot: slot B selected\n");
++    } else {
++        uart_puts("boot: slot A selected\n");
++    }
++#endif
+@@ -43 +162 @@
+-        uart_puts("boot: kernel image validate failed, rc = 0x");
++        uart_puts("boot: bundle validate failed, rc = 0x");
+@@ -50 +169 @@
+-    uart_puts("boot: kernel image crc ok\n");
++    uart_puts("boot: bundle CRCs ok\n");
+@@ -53 +172 @@
+-    uart_put_hex64(BOOT_IMAGE_ADDR);
++    uart_put_hex64(storage.base);
+@@ -69 +188 @@
+-    uart_put_hex64((uint64_t)(INITRD_LOAD_ADDR + INITRAMFS_SIZE));
++    uart_put_hex64((uint64_t)(INITRD_LOAD_ADDR + initrd_size));
+@@ -84 +203 @@
+-                           (uint64_t)(INITRD_LOAD_ADDR + INITRAMFS_SIZE),
++                           (uint64_t)(INITRD_LOAD_ADDR + initrd_size),
+@@ -99,0 +219,2 @@
++    mmu_dcache_clean_range(kernel_entry, kernel_size);
++    mmu_dcache_clean_range(INITRD_LOAD_ADDR, initrd_size);
+@@ -101,0 +223,3 @@
++#ifdef BOOT_TEST_MMU
++    mmu_test_disabled();
++#endif
+@@ -111,0 +236 @@
++        "msr daifset, #0xf\n"
+diff --git a/arm64-linux-boot/bootloader/src/exception.c b/arm64-linux-boot/bootloader/src/exception.c
+index 8227f19d22bbf2cc240a71ed91ddbc8f5f53895d..e3912030ecf2303a302392d9cd33184251759fd4 100644
+--- a/arm64-linux-boot/bootloader/src/exception.c
++++ b/arm64-linux-boot/bootloader/src/exception.c
+@@ -66,0 +67 @@
++    case 0x3C: return "brk aarch64";
+diff --git a/arm64-linux-boot/bootloader/src/exception_vectors.S b/arm64-linux-boot/bootloader/src/exception_vectors.S
+index 37f70708c833cc8595816ad2d93b7c9e20dc2ff2..094ec21297e64487e42373f32f84abfdea0b2fe0 100644
+--- a/arm64-linux-boot/bootloader/src/exception_vectors.S
++++ b/arm64-linux-boot/bootloader/src/exception_vectors.S
+@@ -1,0 +2,6 @@
++/*
++    汇编器中，.align N 的含义是：把当前地址对齐到 2 的 N 次方字节的整数倍。
++    但是为什么要对齐到 2 的 11 次方字节的整数倍呢？
++    这是因为 ARM64 架构要求异常向量表必须对齐到 2KB（即 2048 字节）的边界。
++    2 的 11 次方等于 2048，因此使用 .align 11 可以确保异常向量表的起始地址满足这个对齐要求，从而保证异常处理机制的正确性和性能。  
++*/
+@@ -2,0 +9,5 @@
++/*
++    exception_vectors：异常向量表的“总起始地址”
++    exception_vector_common： 异常向量表中每个异常处理程序的“公共入口点”，用于保存异常发生时的寄存器状态，
++                                并调用异常处理函数 exception_handle。
++*/
+@@ -24 +35 @@
+-.equ FRAME_SIZE,        136
++.equ FRAME_SIZE,        144
+@@ -25,0 +37 @@
++// 这个是模板
+@@ -32,0 +45,6 @@
++/*
++    异常向量表的布局如下：
++    每个异常向量占用 128 字节（0x80），总共有 16 个异常向量（0-15）。
++    每个异常向量的前 8 字节用于存储异常向量的 ID（x18 寄存器），
++    然后跳转到 exception_vector_common 处理公共逻辑。
++*/
+@@ -113,0 +132,4 @@
++    /*
++        保存异常发生时的寄存器状态到栈上，sub减法指令 sp = sp - 144 
++        第 1 步：在栈上腾出 144 字节对齐空间。
++    */ 
+@@ -115,0 +138,5 @@
++    /*
++        此时的SP为低地址
++        str 基址加偏移寻址：把 64 位寄存器 xN 的值写入内存地址 sp + offset 处（注意：它不会改变 sp 本身）。
++        第 2 步：将 x0-x7、x29、x30、sp、elr_el1、spsr_el1、esr_el1、far_el1、CurrentEL 等寄存器的值保存到栈上。
++    */
+@@ -127 +154,7 @@
+-
++    
++    /*
++        add（加法指令：x0 = sp + 144）
++        这里的 add 指令是为了计算“案发前的 SP”，即异常发生前的栈指针位置。
++        因为在异常处理过程中，SP 被减去了 144 字节（FRAME_SIZE），所以我们需要加回去才能得到异常发生前的 SP。
++        这个值对于调试和排查崩溃非常重要，因为它可以帮助我们确定程序在崩溃前的栈状态。
++    */ 
+@@ -130,0 +164,4 @@
++    /*
++        mrs x0, <系统寄存器>（Move to Register from System register）
++        这里的 mrs 指令用于从系统寄存器中读取异常相关的信息，并将其保存到栈上。
++    */
+@@ -145,0 +183,4 @@
++    /*
++        mov x0, sp（寄存器传送：x0 = sp）
++        跳到 exception_handle 函数进行异常处理。
++    */
+@@ -148 +189,4 @@
+-
++    
++/*
++    这个是一个无限循环，防止异常处理函数返回后继续执行异常发生前的代码。
++*/
+diff --git a/arm64-linux-boot/bootloader/src/fdt_fixup.c b/arm64-linux-boot/bootloader/src/fdt_fixup.c
+index ed410096997ea5ee54ba0a69d0960f217422f8d4..14bc1b686429e1bbb421c243a271b30c049f9df3 100644
+--- a/arm64-linux-boot/bootloader/src/fdt_fixup.c
++++ b/arm64-linux-boot/bootloader/src/fdt_fixup.c
+@@ -1,0 +2,3 @@
++#include <limits.h>
++#include "platform.h"
++#include "string.h"
+@@ -4,0 +8,12 @@
++/* The input window exists in RAM but is not necessarily fully supplied by the
++ * loader. Bound all libfdt reads by that reserved window. */
++static int source_fdt_check(const void *fdt)
++{
++    int rc;
++    if (!fdt) return -FDT_ERR_BADVALUE;
++    if (((uintptr_t)fdt & 7) != 0) return -FDT_ERR_ALIGNMENT;
++    if (fdt_totalsize(fdt) > FDT_SOURCE_SIZE) return -FDT_ERR_TRUNCATED;
++    rc = fdt_check_header(fdt);
++    return rc;
++}
++
+@@ -28 +43,2 @@
+-    if (src_fdt == 0 || dst_fdt == 0 || bootargs == 0 || dst_size == 0) {
++    if (src_fdt == 0 || dst_fdt == 0 || bootargs == 0 || dst_size == 0 ||
++        dst_size > INT_MAX || initrd_end <= initrd_start) {
+@@ -31,0 +48,2 @@
++    rc = source_fdt_check(src_fdt);
++    if (rc < 0) return rc;
+@@ -68,0 +87,44 @@
++
++/* Find a root-level memory bank containing the entire requested interval. */
++int fdt_memory_contains(const void *fdt, uint64_t address, uint64_t size,
++                        uint64_t *bank_base, uint64_t *bank_size)
++{
++    int root, node, ac, sc, len;
++    const fdt32_t *p;
++    uint64_t end;
++
++    if (!fdt || !size || address > UINT64_MAX - size)
++        return -FDT_ERR_BADVALUE;
++    int check = source_fdt_check(fdt);
++    if (check != 0) return check;
++    root = fdt_path_offset(fdt, "/");
++    p = fdt_getprop(fdt, root, "#address-cells", &len);
++    ac = p && len == 4 ? (int)fdt32_to_cpu(*p) : 2;
++    p = fdt_getprop(fdt, root, "#size-cells", &len);
++    sc = p && len == 4 ? (int)fdt32_to_cpu(*p) : 1;
++    if (ac < 1 || ac > 2 || sc < 1 || sc > 2)
++        return -FDT_ERR_BADNCELLS;
++    end = address + size;
++    fdt_for_each_subnode(node, fdt, root) {
++        const char *type = fdt_getprop(fdt, node, "device_type", &len);
++        int count;
++        if (!type || len != 7 || memcmp(type, "memory", 7))
++            continue;
++        p = fdt_getprop(fdt, node, "reg", &len);
++        if (!p || len <= 0 || len % ((ac + sc) * 4))
++            return -FDT_ERR_BADVALUE;
++        count = len / 4;
++        while (count >= ac + sc) {
++            uint64_t base = 0, span = 0;
++            for (int i = 0; i < ac; ++i) base = (base << 32) | fdt32_to_cpu(*p++);
++            for (int i = 0; i < sc; ++i) span = (span << 32) | fdt32_to_cpu(*p++);
++            count -= ac + sc;
++            if (span && base <= UINT64_MAX - span && address >= base && end <= base + span) {
++                if (bank_base) *bank_base = base;
++                if (bank_size) *bank_size = span;
++                return 0;
++            }
++        }
++    }
++    return -FDT_ERR_NOTFOUND;
++}
+diff --git a/arm64-linux-boot/bootloader/src/image.c b/arm64-linux-boot/bootloader/src/image.c
+index b6c37a7fc7f6951c6da9be4c6a8efa2d5e33ffdb..c71d70c98c03b71c160143c843ef3125314c3208 100644
+--- a/arm64-linux-boot/bootloader/src/image.c
++++ b/arm64-linux-boot/bootloader/src/image.c
+@@ -3,0 +4 @@
++#include "string.h"
+@@ -37 +38,8 @@
+-    const boot_image_header_t *hdr = (const boot_image_header_t *)(uintptr_t)image_addr;
++    const boot_image_header_t *hdr;
++
++    /* This legacy path accepts only the fixed preloaded package window. */
++    if (image_addr != BOOT_IMAGE_ADDR || kernel_entry == 0 ||
++        kernel_size == 0 || kernel_crc32 == 0) {
++        return -7;
++    }
++    hdr = (const boot_image_header_t *)(uintptr_t)image_addr;
+@@ -55 +63,3 @@
+-    if (hdr->kernel_size == 0) {
++    if (hdr->kernel_size == 0 ||
++        hdr->kernel_size > INITRD_LOAD_ADDR - KERNEL_LOAD_ADDR ||
++        hdr->reserved != 0) {
+@@ -64,0 +75,42 @@
++static uint64_t image_read_le(const uint8_t *p, unsigned n)
++{
++    uint64_t v = 0;
++    for (unsigned i = 0; i < n; ++i) v |= (uint64_t)p[i] << (8 * i);
++    return v;
++}
++
++/* Select an Image location within a reserved RAM window.  The base is 2 MiB
++ * aligned; text_offset comes from the Image header, not the package metadata. */
++int image_select_location(const uint8_t *p, uint64_t file_size, uint64_t *entry)
++{
++    uint64_t offset, runtime, flags, capacity;
++    if (!p || !entry || file_size < 64) return -8;
++    offset = image_read_le(p + 8, 8);
++    runtime = image_read_le(p + 16, 8);
++    flags = image_read_le(p + 24, 8);
++    if (image_read_le(p + 56, 4) != 0x644d5241U || (flags & 1) || !runtime ||
++        offset >= INITRD_LOAD_ADDR - KERNEL_LOAD_ADDR) return -8;
++    *entry = KERNEL_LOAD_ADDR + offset;
++    capacity = INITRD_LOAD_ADDR - *entry;
++    if (file_size > capacity || runtime > capacity) return -8;
++    return 0;
++}
++
++/* Validate Image requirements independently of the host-side packer. */
++int image_validate_arm64(uint64_t address, uint64_t file_size)
++{
++    const uint8_t *p = (const uint8_t *)(uintptr_t)address;
++    uint64_t offset, runtime_size, flags, capacity;
++    if (address != KERNEL_LOAD_ADDR || file_size < 64 ||
++        file_size > INITRD_LOAD_ADDR - KERNEL_LOAD_ADDR)
++        return -8;
++    offset = image_read_le(p + 8, 8);
++    runtime_size = image_read_le(p + 16, 8);
++    flags = image_read_le(p + 24, 8);
++    capacity = INITRD_LOAD_ADDR - KERNEL_LOAD_ADDR;
++    if (image_read_le(p + 56, 4) != 0x644d5241U || (flags & 1) ||
++        !runtime_size || runtime_size > capacity || offset > address ||
++        ((address - offset) & 0x1fffffULL))
++        return -8;
++    return 0;
++}
+@@ -81 +133,34 @@
+-    return 0;
++    return image_validate_arm64(*kernel_entry, *kernel_size);
++}
++
++/* Validate via bounded storage reads before copying to RAM. */
++static int storage_crc32(const struct image_storage *s, uint64_t off, uint64_t size, uint32_t *out)
++{
++    uint8_t buf[512]; uint32_t crc = 0xffffffffU;
++    while (size) {
++        size_t n = size < sizeof(buf) ? (size_t)size : sizeof(buf);
++        if (storage_read(s, off, buf, n)) return -1;
++        for (size_t i = 0; i < n; i++) crc = crc32_update(crc, buf[i]);
++        off += n; size -= n;
++    }
++    *out = crc ^ 0xffffffffU; return 0;
++}
++static int bundle_load_v1(const struct image_storage *storage, uint64_t *kernel_entry, uint64_t *kernel_size, uint64_t *initrd_size)
++{
++    uint8_t p[56], image_header[64]; uint64_t total, offset, ksize, isize, entry;
++    uint32_t kcrc, icrc, actual;
++    if (!storage || !kernel_entry || !kernel_size || !initrd_size || storage_read(storage, 0, p, sizeof(p))) return -10;
++    if (memcmp(p, "A64PKG1\0", 8) || image_read_le(p + 8, 4) != 1 || image_read_le(p + 12, 4) != 56) return -11;
++    total = image_read_le(p + 16, 8); offset = image_read_le(p + 24, 8);
++    ksize = image_read_le(p + 32, 8); isize = image_read_le(p + 40, 8);
++    kcrc = (uint32_t)image_read_le(p + 48, 4); icrc = (uint32_t)image_read_le(p + 52, 4);
++    if (offset != 56 || total > BUNDLE_MAX_SIZE || total > storage->size || total < offset ||
++        ksize < 64 || ksize > INITRD_LOAD_ADDR - KERNEL_LOAD_ADDR || ksize > total - offset ||
++        !isize || isize > FDT_LOAD_ADDR - INITRD_LOAD_ADDR || isize != total - offset - ksize) return -12;
++    if (storage_crc32(storage, offset, ksize, &actual) || actual != kcrc ||
++        storage_crc32(storage, offset + ksize, isize, &actual) || actual != icrc) return -13;
++    if (storage_read(storage, offset, image_header, sizeof(image_header)) ||
++        image_select_location(image_header, ksize, &entry)) return -14;
++    if (storage_read(storage, offset, (void *)(uintptr_t)entry, ksize)) return -12;
++    if (storage_read(storage, offset + ksize, (void *)(uintptr_t)INITRD_LOAD_ADDR, isize)) return -12;
++    *kernel_entry = entry; *kernel_size = ksize; *initrd_size = isize; return 0;
+@@ -82,0 +168,13 @@
++
++int bundle_load(const struct image_storage *storage, uint64_t *kernel_entry, uint64_t *kernel_size, uint64_t *initrd_size)
++{
++#ifdef BOOT_REQUIRE_SIGNATURE
++    extern int authenticate_bundle(const struct image_storage *, struct image_storage *);
++    struct image_storage inner;
++    int rc = authenticate_bundle(storage, &inner);
++    if (rc) return rc;
++    return bundle_load_v1(&inner, kernel_entry, kernel_size, initrd_size);
++#else
++    return bundle_load_v1(storage, kernel_entry, kernel_size, initrd_size);
++#endif
++}
+\ No newline at end of file
+diff --git a/arm64-linux-boot/bootloader/src/mmu_platform.c b/arm64-linux-boot/bootloader/src/mmu_platform.c
+index e2c3cb72c5383ccfdb4b2dd072a18701e3dd8b8b..fb37b868d7693b9bcd1c93d3346a15ad7fdd6b1b 100644
+--- a/arm64-linux-boot/bootloader/src/mmu_platform.c
++++ b/arm64-linux-boot/bootloader/src/mmu_platform.c
+@@ -11,0 +12,8 @@
++    {
++        .name = "flash",
++        .va = 0,
++        .pa = 0,
++        .size = 0x08000000ULL,
++        .attr = MMU_MEM_NORMAL,
++        .flags = MMU_REGION_EXEC,
++    },
+diff --git a/arm64-linux-boot/bootloader/src/start.S b/arm64-linux-boot/bootloader/src/start.S
+index 91ffb8f654b896e0a06deed7d3ead565333c0da7..c5f62ed8fc4673518a2e7a8f437e2674568a0845 100644
+--- a/arm64-linux-boot/bootloader/src/start.S
++++ b/arm64-linux-boot/bootloader/src/start.S
+@@ -0,0 +1,10 @@
++/*
++    这个文件是启动文件，负责在裸机环境下初始化 CPU 和内存，然后跳转到 C 语言的 boot_main() 函数。
++*/
++
++/*
++    它们声明入口的位置，本身不是 CPU 执行的指令。
++    .section（汇编伪指令）它不是给 CPU 执行的指令，而是给汇编器看的命令。 意思是：“从下面开始的代码，请放进我指定的这个 " 段（盒子）" 里。
++    .text.boot（段的名字）默认情况下，普通代码都会被装进叫 .text 的大盒子里。
++                                这里作者专门给启动代码起了个专属名字 .text.boot，相当于贴了个“启动代码专用”的标签，把它和普通 C 函数区分开。
++*/ 
+@@ -4,0 +15,49 @@
++    # 进入裸机环境后，CPU 的状态寄存器 DAIF（Debug, SError, IRQ, FIQ）里，所有中断屏蔽位都是 1，表示所有中断都被屏蔽了。
++    msr daifset, #0xf
++    # 获取当前 CPU 的 Exception Level（异常级别）寄存器 CurrentEL 的值，存入 x0 寄存器。
++    mrs x0, CurrentEL
++    /*
++        因为马上在后面设栈、拷贝 .data、清零 .bss 时，x0 会被反复拿去当临时寄存器覆盖掉。
++        作者想在最后调用 boot_main 时，把“开机最初是从哪个 EL 进来的”作为参数传给 C 代码（所以 第50行 又写了 mov x0, x19），因此先找个后面不会动的寄存器 x19 存起来。
++    */
++    mov x19, x0
++    /*
++        这是 ARM64 硬件寄存器格式规定的：CurrentEL 的级别号存在 [3:2] 位（左移了 2 位），不是最低两位。
++        所以 EL1 是 1 << 2 = 4，EL2 是 2 << 2 = 8，EL3 是 3 << 2 = 12。判断是不是 EL2 就只能跟 #8 比。
++    */
++    cmp x0, #8
++    /* 
++        意思是：“只有当前在 EL2 时，才执行下面那段 EL2→EL1 的降级代码；如果已经不在 EL2 了，就直接跳过，去 1: 开始设栈和初始化内存。” 
++        1f 表示 forward，往后找最近的局部标签 1:，省得给每个小跳转都起长名字。
++    */
++    b.ne 1f
++    /* 
++        进入 64 位（AArch64）的 EL1h 模式，同时保持中断关闭，并开启物理定时器的访问权限。
++        把 HCR_EL2 的第 31 位（RW 位）置 1，告诉 CPU：EL1 必须运行在 64 位（AArch64）模式。
++        不设的话默认可能是 32 位，一切过去就会把 64 位代码当 32 位解码直接跑飞。
++    */
++    mov x0, #(1 << 31)
++    msr hcr_el2, x0
++    /*
++        允许 EL1 访问物理计数器/物理定时器（#3 把最低两位置 1），并把虚拟定时器偏移量清零（xzr 是零寄存器）。
++        则 真实时间会等于虚拟时间
++        否则后面 EL1 或 Linux 内核一读系统时间就会触发权限异常。
++    */
++    mrs x0, cnthctl_el2
++    orr x0, x0, #3
++    msr cnthctl_el2, x0
++    msr cntvoff_el2, xzr
++    /* 设置 EL1 的栈顶地址为 __stack_top */
++    ldr x0, =__stack_top
++    msr sp_el1, x0
++    /* 告诉 CPU，等会儿执行 eret（异常返回）离开 EL2 时，应该以什么状态进入下一个异常级别。 */
++    mov x0, #0x3c5
++    msr spsr_el2, x0
++    /* 把下面最近的 1: 标签处的地址放进 x0。*/
++    adr x0, 1f
++    /* 当你执行 eret（异常返回）离开 EL2 时，CPU 下一步要跳转去执行的指令地址。 */
++    msr elr_el2, x0
++    isb
++    eret
++1:
++    /* 设置栈指针 但是这个栈指针是 EL1 的栈指针 */
+@@ -7 +66,25 @@
+-
++    /*
++        __data_load_start --> 初值来源地址     __data_start --> 运行区域起点    __data_end --> 运行区域终点
++        RAM 脚本没有给 .data 单独安排 Flash 加载位置，当前布局中 LMA 与 VMA 相同。因此来源地址等于目标地址，直接跳过复制。
++        Flash 脚本则明确写了 > RAM AT > FLASH，来源在 Flash、目标在 RAM，需要继续执行复制。
++    */
++    ldr x0, =__data_load_start
++    ldr x1, =__data_start
++    ldr x2, =__data_end
++    cmp x0, x1
++    b.eq 4f
++/*
++        RAM 脚本：拷贝 .data 段
++        .data 段一般是存放已初始化数据的，所以要把初值从 Flash 拷贝到 RAM。
++*/
++5:  cmp x1, x2
++    b.hs 4f
++    ldrb w3, [x0], #1
++    strb w3, [x1], #1
++    b 5b
++/*
++        RAM 脚本：清零 .bss 段
++        __bss_start --> 起点地址    __bss_end --> 终点地址
++        .bss 段一般是存放未初始化数据的，所以都初始化0  
++*/
++4:
+@@ -10 +93 @@
+-
++/* 清零 .bss 段（每次清 8 字节）*/
+@@ -16 +99 @@
+-
++/* 调用 C 语言的 boot_main 函数 */
+@@ -17,0 +101 @@
++    mov x0, x19
+@@ -19 +103 @@
+-
++/* 正常情况下 boot_main 会直接启动 Linux 内核，不会返回。 万一出错返回了，不能让 CPU 往后乱跑去执行未知内存里的垃圾数据，所以在这里拦住：*/
+diff --git a/arm64-linux-boot/bootloader/src/uart_pl011.c b/arm64-linux-boot/bootloader/src/uart_pl011.c
+index ce9508c8d095312743540a3907addba975db749a..c25c1343cd67123dce84bfefabf6c359090bee6b 100644
+--- a/arm64-linux-boot/bootloader/src/uart_pl011.c
++++ b/arm64-linux-boot/bootloader/src/uart_pl011.c
+@@ -4,0 +5,6 @@
++/*
++    内存映射
++    UARTDR 地位为：0x09000000UL  作用：真正用来收发字符的窗口。
++    UARTFR 地位为：0x09000018UL  作用：查看串口硬件当前工作状态的“仪表盘”（只读）。
++    UARTFR_TXFF 为 0x10000       作用：它不是一个单独的寄存器，而是一个位掩码（Bitmask），专门用来从 UARTFR 里检测“ 第 5 位是不是 1 ”
++*/ 
+@@ -9,0 +16 @@
++// 为了保持良好的代码习惯，这个是我们模拟的函数。
+@@ -12 +18,0 @@
+-}
+@@ -13,0 +20,5 @@
++}
++/*
++    UARTFR & UARTFR_TXFF : 死等硬件发送 FIFO 腾出空位；
++    UARTDR = (uint32_t)c : 等到了可以发送了字符了，所以开始往DR上面继续发送数据。
++*/
+@@ -16,2 +27 @@
+-    while (UARTFR & UARTFR_TXFF) {
+-    }
++    while (UARTFR & UARTFR_TXFF) {}
+@@ -30 +40 @@
+-
++// 这个输出的为16进制数字

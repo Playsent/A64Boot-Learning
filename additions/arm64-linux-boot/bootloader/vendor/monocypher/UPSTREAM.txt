@@ -1,0 +1,4 @@
+Monocypher 4.0.2, https://github.com/LoupVaillant/Monocypher
+Source revision: 0d85f98c9d9b0227e42cf795cb527dff372b40a4
+Files retain their upstream BSD-2-Clause OR CC0-1.0 notices.
+No changes to upstream source.

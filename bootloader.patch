@@ -70,6 +70,88 @@ index ac4c6857e55254b981b16f0791473acfd0a8cf36..308ee31803f6585fcc2511a228f09f7c
 @@ -25,0 +31,2 @@
 +int bundle_load(const struct image_storage *storage, uint64_t *kernel_entry, uint64_t *kernel_size, uint64_t *initrd_size);
 +
+diff --git a/arm64-linux-boot/bootloader/include/mmu.h b/arm64-linux-boot/bootloader/include/mmu.h
+index 9e383f9f05f32ee44ddb3a5e9276875dc656b4b5..999c7ae1a92d29018506e6fa7c2d17951305befa 100644
+--- a/arm64-linux-boot/bootloader/include/mmu.h
++++ b/arm64-linux-boot/bootloader/include/mmu.h
+@@ -6,0 +7,9 @@
++/*
++
++    MMU_OK：初始化成功
++    MMU_ERR_INVAL：参数无效（regions 为 NULL 或 count 为 0）
++    MMU_ERR_ALIGN：内存区域未对齐（va、pa、size 不是 4KB 对齐）
++    MMU_ERR_VA_RANGE：虚拟地址范围错误（va + size 超过 48 位虚拟地址空间）
++    MMU_ERR_NO_L2_TABLE：没有足够的 L2 页表可用
++    MMU_ERR_OVERLAP：内存区域重叠
++*/
+@@ -13,0 +23,2 @@
++
++
+@@ -17,0 +29,5 @@ void mmu_disable(void);
++/*
++    把 D-Cache 里还没同步的新数据，老老实实刷回外面的物理内存条（RAM）里去”。
++    start：要刷回内存条的那段区域从哪个地址开始；
++    size：这段区域一共有多少字节长。
++*/
+@@ -19,0 +36,6 @@ void mmu_dcache_clean_range(uint64_t start, uint64_t size);
++/*
++    它读的是 ARM64 里的 SCTLR_EL1 寄存器（英文全称 System Control Register，系统控制寄存器）。
++    第 0 位（M）：MMU 总开关
++    第 2 位（C）：D-Cache（数据缓存）开关
++    第 12 位（I）：I-Cache（指令缓存）开关
++*/
+@@ -20,0 +43,6 @@ uint64_t mmu_read_sctlr(void);
++
++/*
++    拿 L1 根页表物理基址（用于串口打印 ttbr0 和自检查表）
++    @brief 获取 MMU 根页表的物理地址
++    @return 根页表的物理地址
++ */
+@@ -21,0 +50,5 @@ uint64_t mmu_root_table_pa(void);
++/*
++    查 8 张 L2 页表池实际用掉了几张
++    @brief 获取已使用的 L2 页表数量
++    @return 已使用的 L2 页表数量
++*/
+@@ -23,0 +57,5 @@ uint32_t mmu_used_l2_tables(void);
++/*
++ * @brief 获取启动平台的 MMU 区域列表
++ * @param count 返回区域数量
++ * @return MMU 区域列表
++ */
+diff --git a/arm64-linux-boot/bootloader/include/mmu_types.h b/arm64-linux-boot/bootloader/include/mmu_types.h
+index c074373907c27a154fb9fb0cacd5c7f945568a25..33caf371f9421b3c1c10e49d9e3c00187779a710 100644
+--- a/arm64-linux-boot/bootloader/include/mmu_types.h
++++ b/arm64-linux-boot/bootloader/include/mmu_types.h
+@@ -5,0 +6,9 @@
++
++/*
++    为什么用 enum（枚举）？：
++    因为一块地址空间要么是普通存储器，要么是硬件外设寄存器，绝不可能同时是两者（互斥二选一）。
++    硬件区分它们的唯一标准是“读写有没有副作用（Side-Effect）”：
++    MMU_MEM_DEVICE：设备内存 读写寄存器会触发硬件动作，属于有副作用的访问；
++    MMU_MEM_NORMAL：普通内存 读写内存不会触发硬件动作，属于无副作用的访问。
++    副作用：你对一个地址做“读”或“写”时，除了拿到/放下数据之外，还顺带触发了硬件物理世界里的机关（改变了硬件状态）。
++*/
+@@ -10,0 +20,5 @@ typedef enum {
++/*
++    flags：标记位，表示该内存区域的访问权限和执行权限
++    MMU_REGION_RO：只读（Read-Only）标记位，表示该内存区域只能被读取，不能被写入
++    MMU_REGION_EXEC：可执行（Executable）标记位，表示该内存区域可以被执行代码
++*/
+@@ -14 +28,11 @@ typedef enum {
+-typedef struct {
++/*
++    mmu_region_t：表示一个内存区域的结构体
++    name：内存区域的名称，用于调试和日志输出
++    va：虚拟地址（Virtual Address），表示该内存区域在虚拟地址空间中的起始地址
++    pa：物理地址（Physical Address），表示该内存区域在物理地址空间中的起始地址
++    size：内存区域的大小，以字节为单位
++    attr：内存属性，表示该内存区域是普通内存还是设备内存
++    flags：标记位，表示该内存区域的访问权限和执行权限
++*/
++typedef struct
++{
 diff --git a/arm64-linux-boot/bootloader/include/platform.h b/arm64-linux-boot/bootloader/include/platform.h
 index 063df54edaf197ddbdfe46093403654335fabeef..5c7ee8171f8f84f338a5432e5373ad20ab0679e5 100644
 --- a/arm64-linux-boot/bootloader/include/platform.h
@@ -254,12 +336,182 @@ index 3cd7f94ae93377f9932b78a7454d03334cdd74a4..146f1d38fa868a52f7d9dd347ee6c5ee
 @@ -111,0 +236 @@
 +        "msr daifset, #0xf\n"
 diff --git a/arm64-linux-boot/bootloader/src/exception.c b/arm64-linux-boot/bootloader/src/exception.c
-index 8227f19d22bbf2cc240a71ed91ddbc8f5f53895d..b509651edb0942a7c58ee88109173ed38bdb88c0 100644
+index 8227f19d22bbf2cc240a71ed91ddbc8f5f53895d..bc6711e9b2211659e0558709aaa7cc4e278cf4d6 100644
 --- a/arm64-linux-boot/bootloader/src/exception.c
 +++ b/arm64-linux-boot/bootloader/src/exception.c
-@@ -66,0 +67 @@
+@@ -6,0 +7,7 @@ extern void exception_vectors(void);
++/*
++    static：只在本文件内部可见，避免和其他文件重名；
++    inline：建议编译器将函数体直接插入到调用处，减少函数调用开销；
++    vbar_el1 ：EL1 的异常向量表基地址寄存器（Vector Base Address Register）
++
++    msr vbar_el1 %value 将value的值押入到vbar_el1寄存器中，设置异常向量表的基地址。
++*/
+@@ -11,0 +19,6 @@ static inline void write_vbar_el1(uint64_t value)
++/*
++    isb：指令同步屏障（Instruction Synchronization Barrier）
++    在isb前面的指令是刚刚取进来的，并且我们会先执行isb他的后面的指令。
++    1. 等配置生效：必须等 isb 前面所有修改系统寄存器的操作 100% 彻底生效；
++    2. 清空重来（冲刷流水线）：把 isb 后面所有已经提前预读进流水线的指令全部清空作废，等新配置生效后，再重新老老实实取指令执行
++*/
+@@ -16,0 +30,4 @@ static inline void isb(void)
++/*
++    vector_name：根据异常向量 ID 返回对应的异常类型名称
++    vector_id：异常向量 ID，范围为 0~15
++*/
+@@ -19,18 +36,19 @@ static const char *vector_name(uint64_t vector_id)
+-    switch (vector_id) {
+-    case 0: return "current EL with SP0 sync";
+-    case 1: return "current EL with SP0 irq";
+-    case 2: return "current EL with SP0 fiq";
+-    case 3: return "current EL with SP0 serr";
+-    case 4: return "current EL with SPx sync";
+-    case 5: return "current EL with SPx irq";
+-    case 6: return "current EL with SPx fiq";
+-    case 7: return "current EL with SPx serr";
+-    case 8: return "lower EL AArch64 sync";
+-    case 9: return "lower EL AArch64 irq";
+-    case 10: return "lower EL AArch64 fiq";
+-    case 11: return "lower EL AArch64 serr";
+-    case 12: return "lower EL AArch32 sync";
+-    case 13: return "lower EL AArch32 irq";
+-    case 14: return "lower EL AArch32 fiq";
+-    case 15: return "lower EL AArch32 serr";
+-    default: return "unknown";
++    switch (vector_id)
++    {
++        case 0: return "current EL with SP0 sync";
++        case 1: return "current EL with SP0 irq";
++        case 2: return "current EL with SP0 fiq";
++        case 3: return "current EL with SP0 serr";
++        case 4: return "current EL with SPx sync";
++        case 5: return "current EL with SPx irq";
++        case 6: return "current EL with SPx fiq";
++        case 7: return "current EL with SPx serr";
++        case 8: return "lower EL AArch64 sync";
++        case 9: return "lower EL AArch64 irq";
++        case 10: return "lower EL AArch64 fiq";
++        case 11: return "lower EL AArch64 serr";
++        case 12: return "lower EL AArch32 sync";
++        case 13: return "lower EL AArch32 irq";
++        case 14: return "lower EL AArch32 fiq";
++        case 15: return "lower EL AArch32 serr";
++        default: return "unknown";
+@@ -39,0 +58,13 @@ static const char *vector_name(uint64_t vector_id)
++/*
++    ESR_EL1 低 32 位格式（CPU 事故诊断书）：
++bit:  31      26  25  24                             7   6   5          0
++     +----------+----+---------------------------------+---+------------+
++     |    EC    | IL |               ISS               |WnR|    FSC     |
++     |  (6 位)  |(1) |      (整个低 25 位: 24 ~ 0)     |(1)|   (6 位)   |
++     +----------+----+---------------------------------+---+------------+
++          ▲                         ▲                    ▲        ▲
++          │                         │                    └────┬───┘
++     1. esr_ec()               2. esr_iss()              当内存报错时，再从 ISS
++       (事故大类)                (事故详情)               里细分出 WnR 和 FSC
++
++*/
+@@ -41,0 +73,2 @@ static uint32_t esr_ec(uint64_t esr)
++    // 0x3FU = 0b111111，表示取出 ESR_EL1 寄存器的第 26~31 位（EC 字段）
++    // 表示大概的异常类型（Exception Class），用于判断异常的来源和性质。
+@@ -46,0 +80,2 @@ static uint32_t esr_iss(uint64_t esr)
++    // 0x01FFFFFFU = 0b00000001111111111111111111111111，表示取出 ESR_EL1 寄存器的第 0~24 位（ISS 字段）
++    // 表示异常的详细信息（Instruction Specific Syndrome），用于进一步分析异常的原因
+@@ -51,0 +87,2 @@ static uint32_t data_abort_wnr(uint64_t esr)
++    // WnR（Write not Read）位表示数据访问异常是写操作还是读操作
++    // 这个函数通过右移 6 位并与 0x1U 做按位与运算，提取出 ESR_EL1 寄存器的第 6 位（WnR 位），用于判断数据访问异常是写操作还是读操作。
+@@ -56,0 +94,2 @@ static uint32_t data_abort_fsc(uint64_t esr)
++    // FSC（Fault Status Code）位表示数据访问异常的具体类型。
++    // 0x3FU = 0b111111，表示取出 ESR_EL1 寄存器的第 0~5 位（FSC 字段），用于判断数据访问异常的具体原因。
+@@ -59,0 +99,4 @@ static uint32_t data_abort_fsc(uint64_t esr)
++/*
++    它接收刚才 esr_ec() 从 ESR_EL1[31:26] 抠出来的 6 位编码 ec，用 switch 查表把它翻译成可读的英文异常大类名称。
++    作用：打印串口诊断日志时，让你一眼看懂事故类型，不用每次去翻 ARMv8 手册查表。
++*/
+@@ -66,0 +110 @@ static const char *esr_ec_name(uint32_t ec)
 +    case 0x3C: return "brk aarch64";
-@@ -233,2 +234 @@
+@@ -73,0 +118 @@ static const char *esr_ec_name(uint32_t ec)
++// 辅助函数：判断这次异常是不是数据中止（Data Abort）——无论来自更低 EL（0x24）还是当前 EL（0x25），都算。
+@@ -78,0 +124 @@ static int is_data_abort_ec(uint32_t ec)
++// 辅助函数：判断这次异常是不是指令中止（Instruction Abort）——无论来自更低 EL（0x20）还是当前 EL（0x21），都算。
+@@ -83,0 +130,12 @@ static int is_instruction_abort_ec(uint32_t ec)
++
++
++/*
++    它根据故障状态码 fsc，查出“这次内存错误发生在第几级页表（Level 0 / 1 / 2 / 3）”；
++    如果这个错误跟页表层级没关系（比如对齐错误 0x18 或外部总线错误 0x10），就返回 -1。
++
++    代码里特意用空行分成了 3 组，正好对应 ARM64 最核心的 3 类页表错误（每组编码的低 2 位就是页表级数 0~3）：
++
++    0x04 ~ 0x07：Translation Fault（翻译错误 / 缺页） → Level 0 / 1 / 2 / 3
++    0x09 ~ 0x0B：Access Flag Fault（访问标志位 AF=0） → Level 1 / 2 / 3 (4KB 粒度下 L0 只能放表描述符不能直接做块映射，所以从 Level 1 开始)
++    0x0C ~ 0x0F：Permission Fault（权限错误，如写只读页、执行 PXN 页） → Level 0 / 1 / 2 / 3
++*/
+@@ -104 +162,10 @@ static int fsc_level(uint32_t fsc)
+-
++/*
++    它是 FSC（Fault Status Code）的“病因翻译字典”：把 6 位故障状态码翻译成完整的英文病因（犯了什么错 + 在哪一级页表）。
++    0x00 ~ 0x03 Address Size Fault（地址位宽越界）
++    0x04 ~ 0x07 Translation Fault（翻译错误 / 没映射） —— 最常见
++    0x09 ~ 0x0B Access Flag Fault（访问标志错误） —— 手写 MMU 头号大坑
++    0x0C ~ 0x0F Permission Fault（权限错误）
++    0x10 Synchronous External Abort（外部总线中止）
++    0x11 Synchronous Tag Check Fault（内存标签校验错）
++    0x18 Alignment Fault（地址未对齐错误）
++*/
+@@ -107,24 +174,25 @@ static const char *fsc_name(uint32_t fsc)
+-    switch (fsc) {
+-    case 0x00: return "address size fault level 0";
+-    case 0x01: return "address size fault level 1";
+-    case 0x02: return "address size fault level 2";
+-    case 0x03: return "address size fault level 3";
+-
+-    case 0x04: return "translation fault level 0";
+-    case 0x05: return "translation fault level 1";
+-    case 0x06: return "translation fault level 2";
+-    case 0x07: return "translation fault level 3";
+-
+-    case 0x09: return "access flag fault level 1";
+-    case 0x0A: return "access flag fault level 2";
+-    case 0x0B: return "access flag fault level 3";
+-
+-    case 0x0C: return "permission fault level 0";
+-    case 0x0D: return "permission fault level 1";
+-    case 0x0E: return "permission fault level 2";
+-    case 0x0F: return "permission fault level 3";
+-
+-    case 0x10: return "synchronous external abort";
+-    case 0x11: return "synchronous tag check fault";
+-    case 0x18: return "alignment fault";
+-    default:   return "other/unknown";
++    switch (fsc)
++    {
++        case 0x00: return "address size fault level 0";
++        case 0x01: return "address size fault level 1";
++        case 0x02: return "address size fault level 2";
++        case 0x03: return "address size fault level 3";
++
++        case 0x04: return "translation fault level 0";
++        case 0x05: return "translation fault level 1";
++        case 0x06: return "translation fault level 2";
++        case 0x07: return "translation fault level 3";
++
++        case 0x09: return "access flag fault level 1";
++        case 0x0A: return "access flag fault level 2";
++        case 0x0B: return "access flag fault level 3";
++
++        case 0x0C: return "permission fault level 0";
++        case 0x0D: return "permission fault level 1";
++        case 0x0E: return "permission fault level 2";
++        case 0x0F: return "permission fault level 3";
++
++        case 0x10: return "synchronous external abort";
++        case 0x11: return "synchronous tag check fault";
++        case 0x18: return "alignment fault";
++        default:   return "other/unknown";
+@@ -133,0 +202 @@ static const char *fsc_name(uint32_t fsc)
++// 设置完中断向量表后，调用 exception_init() 来初始化异常处理机制。
+@@ -233,2 +302 @@ void exception_handle(exception_frame_t *frame)
 -    while (1) {
 -    }
 +    while (1) {}
@@ -516,12 +768,60 @@ index b6c37a7fc7f6951c6da9be4c6a8efa2d5e33ffdb..c71d70c98c03b71c160143c843ef3125
 +#endif
 +}
 \ No newline at end of file
+diff --git a/arm64-linux-boot/bootloader/src/mmu_core.c b/arm64-linux-boot/bootloader/src/mmu_core.c
+index 57ee68b997ffb90fc757b8a1c8816591e93ed510..761c071cf9fe3cb818539bc8b65e4874e1f75ece 100644
+--- a/arm64-linux-boot/bootloader/src/mmu_core.c
++++ b/arm64-linux-boot/bootloader/src/mmu_core.c
+@@ -18,2 +18,15 @@
+-
+-// 页表项 (PTE) 的基本标志位 (Bits [1:0])
++/*
++    [ 高位：9 位 ]  +  [ 中位：9 位 ]  +  [ 低位：21 位 ]  =  一共 39 位！
++       (查 L1)           (查 L2)        (2MB 房间内部门牌)
++*/
++
++/*
++     页表项 (PTE) 的基本标志位 (Bits [1:0])
++        一个 64 位的 PTE（页表项）：
++    ┌──────────────┬─────────────────────────┬──────────────┬───────────┐
++    │ 高位 (63~53) │     中间 (47~12 或 21)   │ 低位 (11~2)  │ 最低 2 位  │
++    │  能不能执行   │   真正的物理地址在这里    │ 缓存/只读权限 │ 有效/类型  │
++    └──────────────┴─────────────────────────┴──────────────┴───────────┘
++                                                                ▲
++                                                    你正在看的 Bits [1:0]！
++*/
+@@ -162 +175,7 @@ static void zero_u64(uint64_t *buf, uint32_t count)
+-
++/*
++    #define PTE_VALID            (1ULL << 0)     // Bit 0: 为 1 表示该条目有效，MMU 可以解析它
++    #define PTE_TABLE            (1ULL << 1)     // Bit 1: 为 1 表示该条目指向下一级页表 (目录)
++    #define PTE_BLOCK            (0ULL << 1)     // Bit 1: 为 0 表示该条目直接指向物理内存大块 (Block)
++    #define TABLE_ADDR_MASK      0x0000FFFFFFFFF000ULL  // 提取 L1/L2 目录的基址 (低 12 位强制清零，满足 4KB 对齐)
++    #define L2_BLOCK_MASK        0x0000FFFFFFE00000ULL  // 提取 L2 物理块的基址 (低 21 位强制清零，满足 2MB 对齐)
++*/
 diff --git a/arm64-linux-boot/bootloader/src/mmu_platform.c b/arm64-linux-boot/bootloader/src/mmu_platform.c
-index e2c3cb72c5383ccfdb4b2dd072a18701e3dd8b8b..fb37b868d7693b9bcd1c93d3346a15ad7fdd6b1b 100644
+index e2c3cb72c5383ccfdb4b2dd072a18701e3dd8b8b..659895414840e5ec284f5ab55ac67d1851629374 100644
 --- a/arm64-linux-boot/bootloader/src/mmu_platform.c
 +++ b/arm64-linux-boot/bootloader/src/mmu_platform.c
-@@ -11,0 +12,8 @@
-+    {
+@@ -4,0 +5,4 @@
++/*
++    2MB 是 2 的 21 次方：2^21 = 0x0020 0000
++    1GB 是 2 的 30 次方：2^30 = 0x4000 0000
++*/
+@@ -7,0 +12,5 @@
++/*
++    0x4000 0000 ~ 0x7FFF FFFF 是 RAM 区域，大小为 1GB
++    0x4000 0000 = 1GB = 2^30
++    0x7FFF FFFF = 2GB - 1 = 2^31 - 1
++*/
+@@ -10,0 +20 @@
++
+@@ -12,0 +23,18 @@ static const mmu_region_t virt_regions[] = {
++        /*
++            0x0000 0000 ~ 0x07FF FFFF 是 Flash 区域，大小为 128MB
++            是 Flash 区域，所以属性是 MMU_MEM_NORMAL，表示普通内存
++            而且 Flash 区域是可执行的（Executable），所以 flags 里要加上 MMU_REGION_EXEC 标记位
++        */
 +        .name = "flash",
 +        .va = 0,
 +        .pa = 0,
@@ -529,6 +829,22 @@ index e2c3cb72c5383ccfdb4b2dd072a18701e3dd8b8b..fb37b868d7693b9bcd1c93d3346a15ad
 +        .attr = MMU_MEM_NORMAL,
 +        .flags = MMU_REGION_EXEC,
 +    },
++    {
++        /*
++            0x4000 0000 ~ 0x5FFF FFFF 是 UART0 区域，大小为 2MB
++            是 UART0 区域，所以属性是 MMU_MEM_DEVICE，表示设备内存
++            而且 UART0 区域是不可执行的（Non-Executable），所以 flags 里不要加上 MMU_REGION_EXEC 标记位
++        */
+@@ -20,0 +49,5 @@ static const mmu_region_t virt_regions[] = {
++        /*
++            0x4000 0000 ~ 0x7FFF FFFF 是 RAM 区域，大小为 1GB
++            是 RAM 区域，所以属性是 MMU_MEM_NORMAL，表示普通内存
++            而且 RAM 区域是可执行的（Executable），所以 flags 里要加上 MMU_REGION_EXEC 标记位
++        */
+@@ -29,0 +63,3 @@ static const mmu_region_t virt_regions[] = {
++/*
++    获取 MMU 区域列表，并返回 count -> 区域数量
++*/
 diff --git a/arm64-linux-boot/bootloader/src/start.S b/arm64-linux-boot/bootloader/src/start.S
 index 91ffb8f654b896e0a06deed7d3ead565333c0da7..c5f62ed8fc4673518a2e7a8f437e2674568a0845 100644
 --- a/arm64-linux-boot/bootloader/src/start.S

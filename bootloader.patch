@@ -178,48 +178,67 @@ index d2d6a9273178be9a2275c89c72b003503a55ac8f..1b7c845f5c4dee6071f8b4df23ed9166
 @@ -29,0 +33 @@
 +    ASSERT(__stack_top <= 0x40380000, "bootloader overlaps image package")
 diff --git a/arm64-linux-boot/bootloader/src/boot.c b/arm64-linux-boot/bootloader/src/boot.c
-index 3cd7f94ae93377f9932b78a7454d03334cdd74a4..146f1d38fa868a52f7d9dd347ee6c5ee5a2070c3 100644
+index 3cd7f94ae93377f9932b78a7454d03334cdd74a4..c1823bee3db19c486d0a92d159c6777073ae3b5d 100644
 --- a/arm64-linux-boot/bootloader/src/boot.c
 +++ b/arm64-linux-boot/bootloader/src/boot.c
-@@ -2,0 +3 @@
+@@ -0,0 +1 @@
++// ==================== 头文件与编译期约束 ====================
+@@ -2,0 +4 @@
 +#include "exception.h"
-@@ -9 +10,45 @@
+@@ -7 +9 @@
+-#include "initramfs_info.h"
++#include "initramfs_info.h" // 构建脚本生成的 initramfs 尺寸信息
+@@ -9 +11,61 @@
 -int boot_main(void)
 +#if defined(BOOT_AB) && !defined(BOOT_BUNDLE_FLASH)
-+#error "BOOT_AB requires BOOT_BUNDLE_FLASH"
++#error "BOOT_AB requires BOOT_BUNDLE_FLASH" // A/B 双槽回退仅在 Flash 模式下生效
 +#endif
 +
++// ==================== MMU 自检辅助（仅 -DBOOT_TEST_MMU 时编入） ====================
 +#ifdef BOOT_TEST_MMU
 +static void mmu_test_fail(void)
 +{
 +    uart_puts("boot: MMU self-test failed\n");
-+    for (;;) { __asm__ volatile("wfe"); }
++    for (;;) { __asm__ volatile("wfe"); } // 失败后低功耗死循环挂起
 +}
++
++// 按 39-bit VA 手动走一遍 L1 -> L2 页表，读取 2 MiB Block 描述符（用于核对映射属性）
 +static uint64_t mmu_test_descriptor(uint64_t va)
 +{
 +    const uint64_t *l1 = (const uint64_t *)(uintptr_t)mmu_root_table_pa();
-+    uint64_t entry = l1[(va >> 30) & 511];
-+    if ((entry & 3) != 3) mmu_test_fail();
++    uint64_t entry = l1[(va >> 30) & 511];          // VA[38:30] 索引 L1（每项 1 GiB）
++    if ((entry & 3) != 3) mmu_test_fail();          // bit[1:0] != 0b11 说明不是有效 Table 项
 +    const uint64_t *l2 = (const uint64_t *)(uintptr_t)(entry & 0x0000fffffffff000ULL);
-+    return l2[(va >> 21) & 511];
++    return l2[(va >> 21) & 511];                    // VA[29:21] 索引 L2（每项 2 MiB Block）
 +}
++
++// 开启 MMU 后校验：SCTLR/MAIR 寄存器 + RAM/Flash/UART 描述符属性 + 未映射区空洞
 +static void mmu_test_enabled(void)
 +{
 +    uint64_t mair, sctlr = mmu_read_sctlr();
 +    __asm__ volatile("mrs %0, mair_el1" : "=r"(mair));
-+    uint64_t ram = mmu_test_descriptor(0x40000000ULL);
-+    uint64_t uart = mmu_test_descriptor(0x09000000ULL);
++
++    uint64_t ram   = mmu_test_descriptor(0x40000000ULL);
++    uint64_t uart  = mmu_test_descriptor(0x09000000ULL);
 +    uint64_t flash = mmu_test_descriptor(0x04000000ULL);
 +    const uint64_t xn = (3ULL << 53), base = 0x0000ffffffe00000ULL;
++
++    // 核对 M|C|I(0x1005)、MAIR(0xff00)、Normal=0x705(可执行)、UART=0x601+PXN/UXN、0x08000000=0
 +    if ((sctlr & 0x1005) != 0x1005 || (mair & 0xffff) != 0xff00 ||
-+        (ram & base) != 0x40000000ULL || (ram & 0x71f) != 0x705 || (ram & xn) ||
++        (ram   & base) != 0x40000000ULL || (ram   & 0x71f) != 0x705 || (ram   & xn) ||
 +        (flash & base) != 0x04000000ULL || (flash & 0x71f) != 0x705 || (flash & xn) ||
-+        (uart & base) != 0x09000000ULL || (uart & 0x71f) != 0x601 || (uart & xn) != xn ||
-+        mmu_test_descriptor(0x08000000ULL) != 0) mmu_test_fail();
++        (uart  & base) != 0x09000000ULL || (uart  & 0x71f) != 0x601 || (uart  & xn) != xn ||
++        mmu_test_descriptor(0x08000000ULL) != 0) {
++        mmu_test_fail();
++    }
++
++    // 测试开启缓存后的栈内存读写是否正常
 +    volatile uint64_t probe = 0xabc0123456789defULL;
 +    if (probe != 0xabc0123456789defULL) mmu_test_fail();
 +    uart_puts("boot: MMU attributes and access verified\n");
 +}
++
++// 关闭 MMU 后校验 SCTLR_EL1 的 M(bit0)、C(bit2)、I(bit12) 已全清零
 +static void mmu_test_disabled(void)
 +{
 +    if (mmu_read_sctlr() & 0x1005) mmu_test_fail();
@@ -227,32 +246,37 @@ index 3cd7f94ae93377f9932b78a7454d03334cdd74a4..146f1d38fa868a52f7d9dd347ee6c5ee
 +}
 +#endif
 +
++// .data 段重定位探针：Flash 模式下靠 start.S 从 LMA 搬运到 RAM VMA 后才会等于该魔数
 +static volatile uint64_t data_relocation_probe = 0x123456789abcdef0ULL;
 +
++// ==================== 启动主控函数（由 start.S 设好栈后跳转进入） ====================
 +int boot_main(uint64_t entry_el)
-@@ -15,0 +61,2 @@
-+    uint64_t initrd_size;
+@@ -14,2 +76,2 @@ int boot_main(void)
+-    uint64_t kernel_entry;
+-    uint64_t kernel_size;
++    uint64_t kernel_entry, kernel_size, initrd_size;
 +    uint64_t ram_base, ram_size;
-@@ -16,0 +64 @@
+@@ -16,0 +79 @@ int boot_main(void)
 +    uint64_t current_el;
-@@ -18,0 +67,32 @@
-+    uart_puts("boot: entry EL    = 0x");
-+    uart_put_hex64(entry_el >> 2);
-+    uart_puts("\n");
+@@ -17,0 +81 @@ int boot_main(void)
++    // ── 第 1～2 层衔接：串口初始化、EL1 环境确认、.data 与定时器自检、异常表挂载 ──
+@@ -18,0 +83,32 @@ int boot_main(void)
++    uart_puts("boot: entry EL    = 0x"); uart_put_hex64(entry_el >> 2); uart_puts("\n");
++
 +    __asm__ volatile("mrs %0, CurrentEL" : "=r"(current_el));
-+    uart_puts("boot: CurrentEL   = 0x");
-+    uart_put_hex64(current_el >> 2);
-+    uart_puts("\n");
++    uart_puts("boot: CurrentEL   = 0x"); uart_put_hex64(current_el >> 2); uart_puts("\n");
 +    if ((current_el >> 2) != 1) {
 +        uart_puts("boot: unsupported exception level; EL1 required\n");
 +        for (;;) { __asm__ volatile("wfe"); }
 +    }
++
 +    if (data_relocation_probe != 0x123456789abcdef0ULL) {
 +        uart_puts("boot: data relocation failed\n");
 +        for (;;) { __asm__ volatile("wfe"); }
 +    }
 +    uart_puts("boot: data relocation ok\n");
-+    /* CNT* accesses trap if EL2 failed to grant EL1 physical timer access. */
++
++    // 探测 EL1 物理计数器：若 EL2 降级时没配好 CNTHCTL_EL2，这里会直接触发陷入异常
 +    uint64_t freq, before, after;
 +    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
 +    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(before));
@@ -264,17 +288,31 @@ index 3cd7f94ae93377f9932b78a7454d03334cdd74a4..146f1d38fa868a52f7d9dd347ee6c5ee
 +        for (;;) { __asm__ volatile("wfe"); }
 +    }
 +    uart_puts("boot: EL1 physical counter ok\n");
-+    exception_init();
++
++    exception_init();                               // 设置 VBAR_EL1 挂载 16 项异常向量表
 +#ifdef BOOT_TEST_EXCEPTION
-+    __asm__ volatile("brk #0");
++    __asm__ volatile("brk #0");                     // 可选自测：主动触发异常验证崩溃现场打印
 +#endif
-@@ -34,0 +115,3 @@
+@@ -22,0 +119 @@ int boot_main(void)
++    // ── 第 3 层衔接：构建恒等页表并开启 MMU + Cache（加速后面的验签、CRC32 和拷贝） ──
+@@ -24 +120,0 @@ int boot_main(void)
+-
+@@ -30,2 +126 @@ int boot_main(void)
+-        while (1) {
+-        }
++        while (1) { }
+@@ -34,0 +130,3 @@ int boot_main(void)
 +#ifdef BOOT_TEST_MMU
 +    mmu_test_enabled();
 +#endif
-@@ -41 +124,37 @@
--    rc = image_validate(BOOT_IMAGE_ADDR, &kernel_entry, &kernel_size);
-+    /* Require the full fixed working window to be backed by one DT memory bank. */
+@@ -37,3 +135,41 @@ int boot_main(void)
+-    uart_puts("boot: ttbr0       = 0x");
+-    uart_put_hex64(mmu_root_table_pa());
+-    uart_puts("\n");
++    uart_puts("boot: ttbr0       = 0x"); uart_put_hex64(mmu_root_table_pa()); uart_puts("\n");
++
++    // ── 第 4 层 Step 1：体检物理内存地图 ──
++    // 检查源 DTB 的 /memory 节点是否完整覆盖 [0x40000000, 0x58000000) 共 384 MiB 工作窗口
 +    rc = fdt_memory_contains((const void *)FDT_LOAD_ADDR, 0x40000000ULL,
 +                             BUNDLE_LOAD_ADDR + BUNDLE_MAX_SIZE - 0x40000000ULL,
 +                             &ram_base, &ram_size);
@@ -282,59 +320,139 @@ index 3cd7f94ae93377f9932b78a7454d03334cdd74a4..146f1d38fa868a52f7d9dd347ee6c5ee
 +        uart_puts("boot: FDT memory layout invalid\n");
 +        while (1) { }
 +    }
-+    uart_puts("boot: RAM base    = 0x");
-+    uart_put_hex64(ram_base);
-+    uart_puts(" size = 0x");
-+    uart_put_hex64(ram_size);
-+    uart_puts("\n");
++    uart_puts("boot: RAM base    = 0x"); uart_put_hex64(ram_base);
++    uart_puts(" size = 0x"); uart_put_hex64(ram_size); uart_puts("\n");
 +
++    // ── 第 4 层 Step 2：选择存储后端并加载镜像（支持 Flash A/B 槽位回退） ──
 +    kernel_entry = KERNEL_LOAD_ADDR;
 +#ifdef BOOT_BUNDLE_FLASH
 +#ifdef BOOT_AB
-+    struct image_storage storage = { 0x04000000ULL, 0x02000000ULL };
++    struct image_storage storage = { 0x04000000ULL, 0x02000000ULL }; // Slot A：32 MiB
 +#else
-+    struct image_storage storage = { 0x04000000ULL, 0x04000000ULL };
++    struct image_storage storage = { 0x04000000ULL, 0x04000000ULL }; // 单槽 Flash：64 MiB
 +#endif
 +    uart_puts("boot: bundle backend flash\n");
 +#else
-+    struct image_storage storage = { BUNDLE_LOAD_ADDR, BUNDLE_MAX_SIZE };
++    struct image_storage storage = { BUNDLE_LOAD_ADDR, BUNDLE_MAX_SIZE }; // RAM：0x50000000 (128 MiB)
 +    uart_puts("boot: bundle backend ram\n");
 +#endif
++
++    // 验签（若开启）+ 校验 CRC32 + 解析 ARM64 Image 头 + 拷贝 Kernel 与 Initrd
 +    rc = bundle_load(&storage, &kernel_entry, &kernel_size, &initrd_size);
++
 +#if defined(BOOT_AB) && defined(BOOT_BUNDLE_FLASH)
 +    if (rc != 0) {
 +        uart_puts("boot: slot A invalid; try slot B\n");
-+        storage.base = 0x06000000ULL;
++        storage.base = 0x06000000ULL;               // Slot A 校验失败，切到 Slot B 重试
 +        rc = bundle_load(&storage, &kernel_entry, &kernel_size, &initrd_size);
 +        if (!rc) uart_puts("boot: slot B selected\n");
 +    } else {
 +        uart_puts("boot: slot A selected\n");
 +    }
 +#endif
-@@ -43 +162 @@
+@@ -41 +176,0 @@ int boot_main(void)
+-    rc = image_validate(BOOT_IMAGE_ADDR, &kernel_entry, &kernel_size);
+@@ -43 +178 @@ int boot_main(void)
 -        uart_puts("boot: kernel image validate failed, rc = 0x");
 +        uart_puts("boot: bundle validate failed, rc = 0x");
-@@ -50 +169 @@
+@@ -46,2 +181 @@ int boot_main(void)
+-        while (1) {
+-        }
++        while (1) { }
+@@ -50,30 +184,11 @@ int boot_main(void)
 -    uart_puts("boot: kernel image crc ok\n");
-+    uart_puts("boot: bundle CRCs ok\n");
-@@ -53 +172 @@
+-
+-    uart_puts("boot: image addr   = 0x");
 -    uart_put_hex64(BOOT_IMAGE_ADDR);
-+    uart_put_hex64(storage.base);
-@@ -69 +188 @@
+-    uart_puts("\n");
+-
+-    uart_puts("boot: kernel entry = 0x");
+-    uart_put_hex64(kernel_entry);
+-    uart_puts("\n");
+-
+-    uart_puts("boot: kernel size  = 0x");
+-    uart_put_hex64(kernel_size);
+-    uart_puts("\n");
+-
+-    uart_puts("boot: initrd start = 0x");
+-    uart_put_hex64(INITRD_LOAD_ADDR);
+-    uart_puts("\n");
+-
+-    uart_puts("boot: initrd end   = 0x");
 -    uart_put_hex64((uint64_t)(INITRD_LOAD_ADDR + INITRAMFS_SIZE));
-+    uart_put_hex64((uint64_t)(INITRD_LOAD_ADDR + initrd_size));
-@@ -84 +203 @@
+-    uart_puts("\n");
+-
+-    uart_puts("boot: fdt src addr = 0x");
+-    uart_put_hex64(FDT_LOAD_ADDR);
+-    uart_puts("\n");
+-
+-    uart_puts("boot: fdt dst addr = 0x");
+-    uart_put_hex64(FDT_RUNTIME_ADDR);
+-    uart_puts("\n");
+-
++    // 打印装载落位信息，方便串口定位或 GDB 对照
++    uart_puts("boot: bundle CRCs ok\n");
++    uart_puts("boot: image addr   = 0x"); uart_put_hex64(storage.base);                    uart_puts("\n");
++    uart_puts("boot: kernel entry = 0x"); uart_put_hex64(kernel_entry);                    uart_puts("\n");
++    uart_puts("boot: kernel size  = 0x"); uart_put_hex64(kernel_size);                     uart_puts("\n");
++    uart_puts("boot: initrd start = 0x"); uart_put_hex64(INITRD_LOAD_ADDR);                uart_puts("\n");
++    uart_puts("boot: initrd end   = 0x"); uart_put_hex64(INITRD_LOAD_ADDR + initrd_size);  uart_puts("\n");
++    uart_puts("boot: fdt src addr = 0x"); uart_put_hex64(FDT_LOAD_ADDR);                   uart_puts("\n");
++    uart_puts("boot: fdt dst addr = 0x"); uart_put_hex64(FDT_RUNTIME_ADDR);                uart_puts("\n");
++
++    // ── 第 4 层 Step 3：修补运行时设备树（0x4A000000 -> 0x4A100000） ──
+@@ -84 +199 @@ int boot_main(void)
 -                           (uint64_t)(INITRD_LOAD_ADDR + INITRAMFS_SIZE),
 +                           (uint64_t)(INITRD_LOAD_ADDR + initrd_size),
-@@ -99,0 +219,2 @@
+@@ -91,2 +206 @@ int boot_main(void)
+-        while (1) {
+-        }
++        while (1) { }
+@@ -96,3 +210 @@ int boot_main(void)
+-    uart_puts("boot: fdt size     = 0x");
+-    uart_put_hex64(fdt_size);
+-    uart_puts("\n");
++    uart_puts("boot: fdt size     = 0x"); uart_put_hex64(fdt_size); uart_puts("\n");
+@@ -99,0 +212,4 @@ int boot_main(void)
++    // ── 第 4 层 Step 4：清场（刷 Cache 到 PoC + 关 MMU）并移交 Linux ──
++    // 必须把刚才写入的三块数据从 D-Cache 刷回主存，否则关闭 Cache 后内核会读到陈旧数据
 +    mmu_dcache_clean_range(kernel_entry, kernel_size);
 +    mmu_dcache_clean_range(INITRD_LOAD_ADDR, initrd_size);
-@@ -101,0 +223,3 @@
+@@ -101,5 +217,4 @@ int boot_main(void)
+-    mmu_disable();
+-
+-    uart_puts("boot: jump kernel = 0x");
+-    uart_put_hex64(kernel_entry);
+-    uart_puts("\n");
++    mmu_disable();                                  // 清 SCTLR_EL1.M|C|I 并失效 TLB（Boot Protocol 硬性要求）
 +#ifdef BOOT_TEST_MMU
 +    mmu_test_disabled();
 +#endif
-@@ -111,0 +236 @@
-+        "msr daifset, #0xf\n"
+@@ -107,3 +222,2 @@ int boot_main(void)
+-    uart_puts("boot: x0(fdt) = 0x");
+-    uart_put_hex64(FDT_RUNTIME_ADDR);
+-    uart_puts("\n");
++    uart_puts("boot: jump kernel = 0x"); uart_put_hex64(kernel_entry);     uart_puts("\n");
++    uart_puts("boot: x0(fdt) = 0x");     uart_put_hex64(FDT_RUNTIME_ADDR); uart_puts("\n");
+@@ -110,0 +225 @@ int boot_main(void)
++    // 严格遵守 ARM64 Linux Boot Protocol 交接寄存器约定：单向跳转，不再返回
+@@ -112,2 +227,3 @@ int boot_main(void)
+-        "mov x0, %0\n"
+-        "mov x1, xzr\n"
++        "msr daifset, #0xf\n"   // 屏蔽 D/A/I/F 四类异步异常，避免交接瞬间进错向量表
++        "mov x0, %0\n"          // x0 = 运行时 DTB 物理地址（0x4A100000）
++        "mov x1, xzr\n"         // x1..x3 规范要求必须清零（保留供未来扩展）
+@@ -116 +232 @@ int boot_main(void)
+-        "br  %1\n"
++        "br  %1\n"              // 无条件跳入内核第一条指令（kernel_entry）
+@@ -122,4 +238,2 @@ int boot_main(void)
+-    while (1) {
+-    }
+-}
+-
++    while (1) { }
++}
+\ No newline at end of file
 diff --git a/arm64-linux-boot/bootloader/src/exception.c b/arm64-linux-boot/bootloader/src/exception.c
 index 8227f19d22bbf2cc240a71ed91ddbc8f5f53895d..bc6711e9b2211659e0558709aaa7cc4e278cf4d6 100644
 --- a/arm64-linux-boot/bootloader/src/exception.c
@@ -581,188 +699,384 @@ index 37f70708c833cc8595816ad2d93b7c9e20dc2ff2..094ec21297e64487e42373f32f84abfd
 +    这个是一个无限循环，防止异常处理函数返回后继续执行异常发生前的代码。
 +*/
 diff --git a/arm64-linux-boot/bootloader/src/fdt_fixup.c b/arm64-linux-boot/bootloader/src/fdt_fixup.c
-index ed410096997ea5ee54ba0a69d0960f217422f8d4..14bc1b686429e1bbb421c243a271b30c049f9df3 100644
+index ed410096997ea5ee54ba0a69d0960f217422f8d4..340da1216416affe7feedfd2847a53ceaeec79e4 100644
 --- a/arm64-linux-boot/bootloader/src/fdt_fixup.c
 +++ b/arm64-linux-boot/bootloader/src/fdt_fixup.c
-@@ -1,0 +2,3 @@
+@@ -0,0 +1 @@
++/* 引入定长整数类型（uint64_t、uintptr_t 等） */
+@@ -1,0 +3,7 @@
++/* 引入 INT_MAX 宏，用于校验传给 libfdt 的 int 类型缓冲区长度不溢出 */
 +#include <limits.h>
++/* 引入平台常量（这里主要使用 FDT_SOURCE_SIZE = 1 MiB） */
 +#include "platform.h"
++/* 引入裸机基础库（提供 memcmp 匹配 "memory" 节点类型） */
 +#include "string.h"
-@@ -4,0 +8,12 @@
-+/* The input window exists in RAM but is not necessarily fully supplied by the
-+ * loader. Bound all libfdt reads by that reserved window. */
++/* 引入本模块对外声明的头文件 */
+@@ -2,0 +11 @@
++/* 引入上游 libfdt 库头文件，提供 DTB 解析、修改、字节序转换等 API */
+@@ -4,0 +14,19 @@
++/* 输入的源 DTB 窗口在 RAM 中（0x4A000000），但未必整个 1 MiB 都由加载器写满，
++ * 也可能是恶意/损坏的畸形 DTB。必须在调用 libfdt 解析前先把它限制在预留窗口大小内。 */
 +static int source_fdt_check(const void *fdt)
 +{
++    /* 暂存 libfdt 返回的错误码 */
 +    int rc;
++    /* 空指针直接拒绝，返回标准参数错误码 */
 +    if (!fdt) return -FDT_ERR_BADVALUE;
++    /* ARM64 Linux 启动协议与 DTB 规范要求设备树物理地址必须 8 字节对齐（低 3 位为 0） */
 +    if (((uintptr_t)fdt & 7) != 0) return -FDT_ERR_ALIGNMENT;
++    /* 先读取 DTB 头部声明的 totalsize，若超出源窗口上限 FDT_SOURCE_SIZE (1 MiB) 则拒绝（防超长 DTB 越界读） */
 +    if (fdt_totalsize(fdt) > FDT_SOURCE_SIZE) return -FDT_ERR_TRUNCATED;
++    /* 调用 libfdt 校验魔数（0xd00dfeed）、版本号以及内部结构体/字符串表偏移是否合法 */
 +    rc = fdt_check_header(fdt);
++    /* 返回校验结果（0 表示合法，负数表示具体的 FDT 错误码） */
 +    return rc;
 +}
 +
-@@ -28 +43,2 @@
++/* 确保运行时 DTB 中存在 "/chosen" 节点：已有则返回节点偏移，没有则新建一个 */
+@@ -6,0 +35 @@ static int ensure_chosen(void *fdt)
++    /* 在根节点下查找路径为 "/chosen" 的节点偏移量 */
+@@ -7,0 +37 @@ static int ensure_chosen(void *fdt)
++    /* 若找到（非负偏移），直接返回该节点偏移 */
+@@ -10,0 +41 @@ static int ensure_chosen(void *fdt)
++    /* 如果失败原因不是“节点不存在”（例如 DTB 结构损坏），直接把错误码向上透传 */
+@@ -13,0 +45 @@ static int ensure_chosen(void *fdt)
++    /* "/chosen" 确实不存在：在根节点（偏移 0）下新建名为 "chosen" 的子节点并返回其新偏移 */
+@@ -16,0 +49 @@ static int ensure_chosen(void *fdt)
++/* 将源 DTB 展开复制到目标运行时缓冲区，并向 /chosen 注入 bootargs 与 initrd 起止地址 */
+@@ -24,0 +58 @@ int fdt_fixup_runtime(void *src_fdt,
++    /* rc：暂存 libfdt 接口返回值；chosen：/chosen 节点在 dst_fdt 中的偏移量 */
+@@ -28 +62,4 @@ int fdt_fixup_runtime(void *src_fdt,
 -    if (src_fdt == 0 || dst_fdt == 0 || bootargs == 0 || dst_size == 0) {
++    /* 严格入参校验：指针不能为空、目标缓冲区大小不能为 0 且不能超过 int 上限（libfdt API 接收 int）、
++     * initrd 结束地址必须严格大于起始地址（确保 initrd 非空且无区间倒挂） */
 +    if (src_fdt == 0 || dst_fdt == 0 || bootargs == 0 || dst_size == 0 ||
 +        dst_size > INT_MAX || initrd_end <= initrd_start) {
-@@ -31,0 +48,2 @@
+@@ -31,0 +69,6 @@ int fdt_fixup_runtime(void *src_fdt,
++    /* 先验证源 DTB 的对齐、尺寸上限与头部合法性，防止把损坏的 DTB 展开 */
 +    rc = source_fdt_check(src_fdt);
 +    if (rc < 0) return rc;
-@@ -68,0 +87,44 @@
 +
-+/* Find a root-level memory bank containing the entire requested interval. */
++    /* 核心步骤 1：将紧凑的源 DTB 复制到 dst_fdt（0x4A100000），并把可写空间扩展为 dst_size（1 MiB），
++     * 这样后面往里面插入/覆盖长字符串属性时才不会报 -FDT_ERR_NOSPACE */
+@@ -36,0 +80 @@ int fdt_fixup_runtime(void *src_fdt,
++    /* 核心步骤 2：定位（或创建）"/chosen" 节点，Linux 内核固定从这里读取启动参数与 initrd 范围 */
+@@ -41,0 +86 @@ int fdt_fixup_runtime(void *src_fdt,
++    /* 核心步骤 3：写入（或覆盖）bootargs 字符串属性（自动包含末尾 '\0'），告诉内核串口和 PID 1 路径 */
+@@ -46,0 +92 @@ int fdt_fixup_runtime(void *src_fdt,
++    /* 核心步骤 4：写入 64 位 linux,initrd-start 属性，libfdt 会自动将其转为 DTB 规定的大端序 */
+@@ -51,0 +98 @@ int fdt_fixup_runtime(void *src_fdt,
++    /* 核心步骤 5：写入 64 位 linux,initrd-end 属性（左闭右开区间，end = start + initrd_size） */
+@@ -56,0 +104 @@ int fdt_fixup_runtime(void *src_fdt,
++    /* 核心步骤 6：紧缩打包 dst_fdt，去掉展开时预留的中间空闲间隙并更新头部的 totalsize */
+@@ -61,0 +110 @@ int fdt_fixup_runtime(void *src_fdt,
++    /* 如果调用方传入了 out_fdt_size，回传紧缩后的精确 DTB 字节数，供后续刷 D-Cache 使用 */
+@@ -65,0 +115 @@ int fdt_fixup_runtime(void *src_fdt,
++    /* 返回 0 表示设备树运行时修补全部成功 */
+@@ -68,0 +119,72 @@ int fdt_fixup_runtime(void *src_fdt,
++
++/* 检查 DTB 根节点下是否存在某个 device_type = "memory" 的物理内存条（bank），
++ * 能够完整包含请求区间 [address, address + size)。成功则返回 0 并可选回传该内存条的起止信息。 */
 +int fdt_memory_contains(const void *fdt, uint64_t address, uint64_t size,
 +                        uint64_t *bank_base, uint64_t *bank_size)
 +{
++    /* root：根节点偏移；node：遍历时的子节点偏移；ac/sc：地址和长度占用的 cell 个数；len：属性字节长度 */
 +    int root, node, ac, sc, len;
++    /* 指向设备树中大端 32 位 cell 数组（fdt32_t）的游标指针 */
 +    const fdt32_t *p;
++    /* 请求检查区间的结束物理地址 */
 +    uint64_t end;
 +
++    /* 校验请求区间有效：指针非空、大小非 0、且 address + size 不会发生 uint64_t 溢出 */
 +    if (!fdt || !size || address > UINT64_MAX - size)
 +        return -FDT_ERR_BADVALUE;
++    /* 先对源 DTB 做对齐、大小与头部检查 */
 +    int check = source_fdt_check(fdt);
 +    if (check != 0) return check;
++    /* 获取根节点 "/" 的节点偏移 */
 +    root = fdt_path_offset(fdt, "/");
++    /* 读取根节点的 #address-cells 属性（决定子节点 reg 里每个基址占几个 32 位整数）；
++     * 按设备树规范，若省略且长度为默认情况则取 2（即 64 位地址） */
 +    p = fdt_getprop(fdt, root, "#address-cells", &len);
 +    ac = p && len == 4 ? (int)fdt32_to_cpu(*p) : 2;
++    /* 读取根节点的 #size-cells 属性（决定子节点 reg 里每个长度占几个 32 位整数）；若省略按规范默认取 1 */
 +    p = fdt_getprop(fdt, root, "#size-cells", &len);
 +    sc = p && len == 4 ? (int)fdt32_to_cpu(*p) : 1;
++    /* 校验 cell 数量合法：本实现只支持 32 位（1 cell）或 64 位（2 cells）地址与长度描述 */
 +    if (ac < 1 || ac > 2 || sc < 1 || sc > 2)
 +        return -FDT_ERR_BADNCELLS;
++    /* 计算待检查内存窗口的结束地址 */
 +    end = address + size;
++    /* 遍历根节点 "/" 下的所有直接子节点 */
 +    fdt_for_each_subnode(node, fdt, root) {
++        /* 获取子节点的 device_type 属性及字节长度 */
 +        const char *type = fdt_getprop(fdt, node, "device_type", &len);
++        /* 记录 reg 属性里包含的 fdt32_t cell 总数 */
 +        int count;
++        /* 只关心 device_type 严格等于 "memory"（包含结尾 '\0' 共 7 字节）的内存节点，其余节点跳过 */
 +        if (!type || len != 7 || memcmp(type, "memory", 7))
 +            continue;
++        /* 读取该 memory 节点的 reg 属性（格式为成对的 <base, span> cell 序列） */
 +        p = fdt_getprop(fdt, node, "reg", &len);
++        /* reg 必须存在、非空，且总字节数必须是单条 (ac + sc) * 4 字节的整数倍，否则说明 DTB 格式坏了 */
 +        if (!p || len <= 0 || len % ((ac + sc) * 4))
 +            return -FDT_ERR_BADVALUE;
++        /* 换算为剩余待解析的 32 位 cell 个数 */
 +        count = len / 4;
++        /* 每次消耗 ac + sc 个 cell，逐条解析该节点描述的多段内存区间 */
 +        while (count >= ac + sc) {
++            /* 初始化当前内存条的基址 base 和跨度 span */
 +            uint64_t base = 0, span = 0;
++            /* 按大端 cell 顺序拼接出 32 位或 64 位基址 base（fdt32_to_cpu 将大端转为主机小端） */
 +            for (int i = 0; i < ac; ++i) base = (base << 32) | fdt32_to_cpu(*p++);
++            /* 按大端 cell 顺序拼接出 32 位或 64 位长度 span */
 +            for (int i = 0; i < sc; ++i) span = (span << 32) | fdt32_to_cpu(*p++);
++            /* 扣减本条记录消耗的 cell 数 */
 +            count -= ac + sc;
++            /* 检查该内存条非空、自身不发生地址溢出，且完整覆盖了 [address, end) 区间 */
 +            if (span && base <= UINT64_MAX - span && address >= base && end <= base + span) {
++                /* 若调用方需要，回传匹配到的物理内存条基址与总大小 */
 +                if (bank_base) *bank_base = base;
 +                if (bank_size) *bank_size = span;
++                /* 找到合法内存覆盖，返回 0 */
 +                return 0;
 +            }
 +        }
 +    }
++    /* 遍历完所有节点仍未找到能包住目标工作区的内存条，返回 -FDT_ERR_NOTFOUND */
 +    return -FDT_ERR_NOTFOUND;
 +}
+\ No newline at end of file
 diff --git a/arm64-linux-boot/bootloader/src/image.c b/arm64-linux-boot/bootloader/src/image.c
-index b6c37a7fc7f6951c6da9be4c6a8efa2d5e33ffdb..c71d70c98c03b71c160143c843ef3125314c3208 100644
+index b6c37a7fc7f6951c6da9be4c6a8efa2d5e33ffdb..0a243f625935db5ceddafe0a18571e9764cee463 100644
 --- a/arm64-linux-boot/bootloader/src/image.c
 +++ b/arm64-linux-boot/bootloader/src/image.c
-@@ -3,0 +4 @@
+@@ -0,0 +1 @@
++/* 引入定长整数类型（uint8_t/uint32_t/uint64_t），确保包头与镜像偏移解析位宽严格固定 */
+@@ -1,0 +3 @@
++/* 引入平台物理内存布局宏（KERNEL_LOAD_ADDR、INITRD_LOAD_ADDR、FDT_LOAD_ADDR、BUNDLE_MAX_SIZE 等） */
+@@ -2,0 +5 @@
++/* 引入镜像模块对外接口与 legacy 头结构体 boot_image_header_t 声明 */
+@@ -3,0 +7,2 @@
++/* 引入裸机内存操作函数（提供 memcmp 校验包头魔数） */
 +#include "string.h"
-@@ -37 +38,8 @@
+@@ -4,0 +10,2 @@
++/* 标准 IEEE 802.3 CRC-32 单字节查表替代版（反射多项式 0xEDB88320），
++ * 作用：无外部压缩库/无大查表内存开销下，逐字节更新 CRC32，与 Python zlib.crc32 算法一致 */
+@@ -6,0 +14 @@ static uint32_t crc32_update(uint32_t crc, uint8_t byte)
++    /* 将当前输入字节异或进 CRC 寄存器的最低 8 位 */
+@@ -8,0 +17 @@ static uint32_t crc32_update(uint32_t crc, uint8_t byte)
++    /* 对该字节的 8 个比特逐位执行右移模 2 除法 */
+@@ -9,0 +19 @@ static uint32_t crc32_update(uint32_t crc, uint8_t byte)
++        /* 若最低位为 1，右移 1 位后与反射生成多项式 0xEDB88320 异或 */
+@@ -12,0 +23 @@ static uint32_t crc32_update(uint32_t crc, uint8_t byte)
++            /* 最低位为 0 时直接逻辑右移 1 位 */
+@@ -16,0 +28 @@ static uint32_t crc32_update(uint32_t crc, uint8_t byte)
++    /* 返回处理完本字节后的中间 CRC 状态 */
+@@ -19,0 +32 @@ static uint32_t crc32_update(uint32_t crc, uint8_t byte)
++/* [Legacy 辅助] 对已经落在内存地址 addr、长度为 size 的连续区域计算 CRC32 校验和 */
+@@ -21,0 +35 @@ uint32_t image_crc32_region(uint64_t addr, uint64_t size)
++    /* 将 64 位物理地址转为只读字节指针，逐字节扫描内存区域 */
+@@ -22,0 +37 @@ uint32_t image_crc32_region(uint64_t addr, uint64_t size)
++    /* IEEE CRC-32 标准规定初始寄存器全为 1（0xFFFFFFFF） */
+@@ -24,0 +40 @@ uint32_t image_crc32_region(uint64_t addr, uint64_t size)
++    /* 遍历 size 个字节并持续更新 CRC 状态 */
+@@ -28,0 +45 @@ uint32_t image_crc32_region(uint64_t addr, uint64_t size)
++    /* 按 IEEE CRC-32 规范对最终结果按位取反后返回 */
+@@ -31,0 +49 @@ uint32_t image_crc32_region(uint64_t addr, uint64_t size)
++/* [Legacy 路径] 解析固定预加载地址（0x40380000）处的旧版 BIMG 头，提取入口、大小与期望 CRC32 */
+@@ -37 +55,2 @@ int image_parse_header(uint64_t image_addr,
 -    const boot_image_header_t *hdr = (const boot_image_header_t *)(uintptr_t)image_addr;
++    /* 指向旧版包头的结构体指针 */
 +    const boot_image_header_t *hdr;
-+
-+    /* This legacy path accepts only the fixed preloaded package window. */
+@@ -38,0 +58,9 @@ int image_parse_header(uint64_t image_addr,
++    /* 旧版路径只接受固定预加载窗口 BOOT_IMAGE_ADDR (0x40380000)，且输出指针均不可为空，否则返回 -7 */
 +    if (image_addr != BOOT_IMAGE_ADDR || kernel_entry == 0 ||
 +        kernel_size == 0 || kernel_crc32 == 0) {
 +        return -7;
 +    }
++    /* 将固定物理地址强转为旧版头结构体指针 */
 +    hdr = (const boot_image_header_t *)(uintptr_t)image_addr;
-@@ -55 +63,3 @@
++
++    /* 校验旧版头魔数是否等于 BOOT_IMAGE_MAGIC (0x42494D47，即 "BIMG")，失败返回 -1 */
+@@ -42,0 +71 @@ int image_parse_header(uint64_t image_addr,
++    /* 校验头占位大小是否严格等于 IMAGE_HEADER_SIZE (0x80000 = 512 KiB)，失败返回 -2 */
+@@ -46,0 +76 @@ int image_parse_header(uint64_t image_addr,
++    /* 校验内核入口必须紧跟在 512 KiB 头之后（0x40380000 + 0x80000 = 0x40400000），失败返回 -3 */
+@@ -50,0 +81 @@ int image_parse_header(uint64_t image_addr,
++    /* 再次核对内核入口是否等于平台固定基准 KERNEL_LOAD_ADDR (0x40400000)，失败返回 -4 */
+@@ -55 +86,4 @@ int image_parse_header(uint64_t image_addr,
 -    if (hdr->kernel_size == 0) {
++    /* 校验内核非空、不会向后踩穿 INITRD_LOAD_ADDR (0x48000000)、且保留字段为 0，失败返回 -5 */
 +    if (hdr->kernel_size == 0 ||
 +        hdr->kernel_size > INITRD_LOAD_ADDR - KERNEL_LOAD_ADDR ||
 +        hdr->reserved != 0) {
-@@ -64,0 +75,42 @@
-+static uint64_t image_read_le(const uint8_t *p, unsigned n)
-+{
-+    uint64_t v = 0;
-+    for (unsigned i = 0; i < n; ++i) v |= (uint64_t)p[i] << (8 * i);
-+    return v;
-+}
-+
-+/* Select an Image location within a reserved RAM window.  The base is 2 MiB
-+ * aligned; text_offset comes from the Image header, not the package metadata. */
-+int image_select_location(const uint8_t *p, uint64_t file_size, uint64_t *entry)
-+{
-+    uint64_t offset, runtime, flags, capacity;
-+    if (!p || !entry || file_size < 64) return -8;
-+    offset = image_read_le(p + 8, 8);
-+    runtime = image_read_le(p + 16, 8);
-+    flags = image_read_le(p + 24, 8);
-+    if (image_read_le(p + 56, 4) != 0x644d5241U || (flags & 1) || !runtime ||
-+        offset >= INITRD_LOAD_ADDR - KERNEL_LOAD_ADDR) return -8;
-+    *entry = KERNEL_LOAD_ADDR + offset;
-+    capacity = INITRD_LOAD_ADDR - *entry;
-+    if (file_size > capacity || runtime > capacity) return -8;
+@@ -58,0 +93 @@ int image_parse_header(uint64_t image_addr,
++    /* 全部检查通过，回填内核入口地址、内核文件大小及期望 CRC32 */
+@@ -61,0 +97,46 @@ int image_parse_header(uint64_t image_addr,
++    /* 返回 0 表示旧版包头解析成功 */
 +    return 0;
 +}
 +
-+/* Validate Image requirements independently of the host-side packer. */
++/* 通用小端序读取工具：从字节流 p 读出 n 字节（n <= 8）并拼装为 uint64_t，
++ * 作用：避免直接强转指针导致非对齐访存异常（Alignment Fault）或依赖 CPU 字节序 */
++static uint64_t image_read_le(const uint8_t *p, unsigned n)
++{
++    /* 初始化累加结果为 0 */
++    uint64_t v = 0;
++    /* 将第 i 个字节左移 8*i 位并按位或拼接（低字节在低位） */
++    for (unsigned i = 0; i < n; ++i) v |= (uint64_t)p[i] << (8 * i);
++    /* 返回拼装完成的无符号 64 位数值 */
++    return v;
++}
++
++/* [v1 主线核心] 解析 ARM64 Linux Image 64 字节头，决定内核真正的物理装载/入口地址。
++ * 设计要点：保留基址 KERNEL_LOAD_ADDR (0x40400000) 是 2 MiB 对齐的；
++ * text_offset 必须从内核自身 Image 头里动态读取，而不是写死在打包器元数据里。 */
++int image_select_location(const uint8_t *p, uint64_t file_size, uint64_t *entry)
++{
++    /* offset：Image 头中的 text_offset；runtime：内核展开后占用的运行时内存大小(image_size)；
++     * flags：内核标志位；capacity：从入口到 initrd 起始地址之间的可用空间上限 */
++    uint64_t offset, runtime, flags, capacity;
++    /* 指针不能为空，且内核文件至少要包含完整的 64 字节 ARM64 Image 头，否则返回 -8 */
++    if (!p || !entry || file_size < 64) return -8;
++    /* 从 Image 头偏移 +8 读取 8 字节 text_offset（内核期望的加载偏移） */
++    offset = image_read_le(p + 8, 8);
++    /* 从 Image 头偏移 +16 读取 8 字节 image_size（运行时总内存需求，含未初始化 .bss） */
++    runtime = image_read_le(p + 16, 8);
++    /* 从 Image 头偏移 +24 读取 8 字节 flags（bit 0 表示大小端） */
++    flags = image_read_le(p + 24, 8);
++    /* 校验 4 项硬性条件：
++     * 1. 偏移 +56 魔数必须等于 0x644d5241（小端 ASCII "ARMd"，确认是 ARM64 Linux Image）
++     * 2. flags bit 0 必须为 0（仅支持小端内核，拒绝大端内核）
++     * 3. runtime (image_size) 必须非 0（防止畸形/旧版未知大小内核踩穿内存）
++     * 4. text_offset 不能超过内核窗口总跨度（0x48000000 - 0x40400000），防止加法后直接越界 */
++    if (image_read_le(p + 56, 4) != 0x644d5241U || (flags & 1) || !runtime ||
++        offset >= INITRD_LOAD_ADDR - KERNEL_LOAD_ADDR) return -8;
++    /* 计算内核实际装载及跳转入口地址：2 MiB 对齐基址 0x40400000 + text_offset */
++    *entry = KERNEL_LOAD_ADDR + offset;
++    /* 计算从 *entry 到 INITRD_LOAD_ADDR (0x48000000) 还剩多少安全可用内存 */
++    capacity = INITRD_LOAD_ADDR - *entry;
++    /* 既要防内核文件本身(file_size)覆盖 initrd，也要防内核启动清零 .bss 后(runtime)踩坏 initrd */
++    if (file_size > capacity || runtime > capacity) return -8;
++    /* 校验通过，返回 0 */
+@@ -64,0 +146,28 @@ int image_parse_header(uint64_t image_addr,
++/* [Legacy 路径] 验证已固定加载在 KERNEL_LOAD_ADDR (0x40400000) 处的 ARM64 Image 头合法性 */
 +int image_validate_arm64(uint64_t address, uint64_t file_size)
 +{
++    /* 将内核所在物理地址转为字节指针以读取 Image 头 */
 +    const uint8_t *p = (const uint8_t *)(uintptr_t)address;
++    /* 声明从头中提取的偏移、运行时大小、标志及窗口容量 */
 +    uint64_t offset, runtime_size, flags, capacity;
++    /* 旧版路径强制要求地址为 0x40400000、文件至少 64B、且文件长度不越过 0x48000000 */
 +    if (address != KERNEL_LOAD_ADDR || file_size < 64 ||
 +        file_size > INITRD_LOAD_ADDR - KERNEL_LOAD_ADDR)
 +        return -8;
++    /* 依次读取 text_offset(+8)、image_size(+16)、flags(+24) */
 +    offset = image_read_le(p + 8, 8);
 +    runtime_size = image_read_le(p + 16, 8);
 +    flags = image_read_le(p + 24, 8);
++    /* 计算内核可用空间上限（0x48000000 - 0x40400000） */
 +    capacity = INITRD_LOAD_ADDR - KERNEL_LOAD_ADDR;
++    /* 校验 ARM64 魔数 "ARMd"、小端标志、runtime_size 非零且不越界，
++     * 以及 (address - offset) 必须 2 MiB 对齐（低 21 位为 0，符合 ARM64 Boot Protocol 对内核基址对齐的要求） */
 +    if (image_read_le(p + 56, 4) != 0x644d5241U || (flags & 1) ||
 +        !runtime_size || runtime_size > capacity || offset > address ||
 +        ((address - offset) & 0x1fffffULL))
 +        return -8;
++    /* 全部满足返回 0 */
 +    return 0;
 +}
-@@ -81 +133,34 @@
++
++/* [Legacy 路径] 旧版单内核全套校验入口：解析 BIMG 头 → 校验 CRC32 → 校验 ARM64 Image 头 */
+@@ -66,0 +176 @@ int image_validate(uint64_t image_addr, uint64_t *kernel_entry, uint64_t *kernel
++    /* 期望 CRC32 与实际算出的 CRC32 */
+@@ -68,0 +179 @@ int image_validate(uint64_t image_addr, uint64_t *kernel_entry, uint64_t *kernel
++    /* 接收子函数返回码 */
+@@ -70,0 +182 @@ int image_validate(uint64_t image_addr, uint64_t *kernel_entry, uint64_t *kernel
++    /* 第一步：解析 0x40380000 处的旧版 BIMG 头 */
+@@ -75,0 +188 @@ int image_validate(uint64_t image_addr, uint64_t *kernel_entry, uint64_t *kernel
++    /* 第二步：对内核区计算 CRC32 并比对，不符返回 -6 */
+@@ -81 +194,23 @@ int image_validate(uint64_t image_addr, uint64_t *kernel_entry, uint64_t *kernel
 -    return 0;
++    /* 第三步：检查内核自身的 ARM64 Image 头字段是否合法 */
 +    return image_validate_arm64(*kernel_entry, *kernel_size);
 +}
 +
-+/* Validate via bounded storage reads before copying to RAM. */
++/* [v1 主线辅助] 通过带边界保护的 storage_read 流式计算存储区某段数据的 CRC32，
++ * 作用：先在原存储介质（RAM/Flash 槽位）验完整性，确认没坏再搬运到运行内存 */
 +static int storage_crc32(const struct image_storage *s, uint64_t off, uint64_t size, uint32_t *out)
 +{
++    /* 栈上 512 字节分块读缓冲，buf 为局部变量不会污染内存窗口；crc 初始化为全 1 */
 +    uint8_t buf[512]; uint32_t crc = 0xffffffffU;
++    /* 循环直到 size 字节全部算完 */
 +    while (size) {
++        /* 本轮读取字节数不超过 512 字节 */
 +        size_t n = size < sizeof(buf) ? (size_t)size : sizeof(buf);
++        /* 安全读取到栈缓冲 buf，越界则返回 -1 */
 +        if (storage_read(s, off, buf, n)) return -1;
++        /* 将当前块逐字节喂入 CRC32 状态机 */
 +        for (size_t i = 0; i < n; i++) crc = crc32_update(crc, buf[i]);
++        /* 推进存储偏移，扣减剩余长度 */
 +        off += n; size -= n;
 +    }
++    /* 按规范取反输出最终 CRC32，返回 0 表示计算成功 */
 +    *out = crc ^ 0xffffffffU; return 0;
-+}
+@@ -82,0 +218,58 @@ int image_validate(uint64_t image_addr, uint64_t *kernel_entry, uint64_t *kernel
++
++/* [v1 主线核心] 解析 A64PKG1\0 Bundle、校验 CRC32 与 ARM64 头，最后把 Kernel 和 Initrd 搬运到目标物理内存 */
 +static int bundle_load_v1(const struct image_storage *storage, uint64_t *kernel_entry, uint64_t *kernel_size, uint64_t *initrd_size)
 +{
++    /* p[56]：存放 56 字节 v1 包头；image_header[64]：存放内核前 64 字节 ARM64 头；
++     * total/offset/ksize/isize/entry 分别为包总长、负载起始偏移、内核大小、initrd 大小、最终内核入口 */
 +    uint8_t p[56], image_header[64]; uint64_t total, offset, ksize, isize, entry;
++    /* kcrc/icrc：包头记录的内核/initrd 期望 CRC32；actual：实际计算出的 CRC32 */
 +    uint32_t kcrc, icrc, actual;
++    /* 参数空指针检查，并从存储窗口偏移 0 安全读取 56 字节包头，失败返回 -10 */
 +    if (!storage || !kernel_entry || !kernel_size || !initrd_size || storage_read(storage, 0, p, sizeof(p))) return -10;
++    /* 校验魔数 "A64PKG1\0"、版本号 == 1、头长度 == 56，不符返回 -11（裸机无 bundle 实测即停在此处打印 0xFFFFFFF5） */
 +    if (memcmp(p, "A64PKG1\0", 8) || image_read_le(p + 8, 4) != 1 || image_read_le(p + 12, 4) != 56) return -11;
++    /* 按小端序解析包总长(+16)、负载偏移(+24)、内核长度(+32)、initrd 长度(+40) */
 +    total = image_read_le(p + 16, 8); offset = image_read_le(p + 24, 8);
 +    ksize = image_read_le(p + 32, 8); isize = image_read_le(p + 40, 8);
++    /* 按小端序解析内核 CRC32(+48) 与 initrd CRC32(+52) */
 +    kcrc = (uint32_t)image_read_le(p + 48, 4); icrc = (uint32_t)image_read_le(p + 52, 4);
++    /* 严密的防重叠与防截断边界检查（任一不满足返回 -12）：
++     * 1. offset == 56（负载紧接包头）、total 不超 128 MiB 上限也不超实际存储大小、total >= offset
++     * 2. 内核至少 64B、不越过 INITRD_LOAD_ADDR (0x48000000)、不超出剩余包体 (total - offset)
++     * 3. initrd 非空、不越过 FDT_LOAD_ADDR (0x4A000000)、且恰好填满剩余包体 (total - offset - ksize) */
 +    if (offset != 56 || total > BUNDLE_MAX_SIZE || total > storage->size || total < offset ||
 +        ksize < 64 || ksize > INITRD_LOAD_ADDR - KERNEL_LOAD_ADDR || ksize > total - offset ||
 +        !isize || isize > FDT_LOAD_ADDR - INITRD_LOAD_ADDR || isize != total - offset - ksize) return -12;
++    /* 先校验后搬运：流式校验存储中 Kernel（偏移 56）和 Initrd（偏移 56+ksize）的 CRC32，不符返回 -13 */
 +    if (storage_crc32(storage, offset, ksize, &actual) || actual != kcrc ||
 +        storage_crc32(storage, offset + ksize, isize, &actual) || actual != icrc) return -13;
++    /* 从存储读取内核前 64 字节 ARM64 Image 头，结合 text_offset 算出最终物理入口 entry 并检查 runtime 容量，失败返回 -14 */
 +    if (storage_read(storage, offset, image_header, sizeof(image_header)) ||
 +        image_select_location(image_header, ksize, &entry)) return -14;
++    /* 全部校验过关：把 Kernel 正式拷贝到计算出的入口地址 entry (0x40400000 + text_offset) */
 +    if (storage_read(storage, offset, (void *)(uintptr_t)entry, ksize)) return -12;
++    /* 把 Initrd 正式拷贝到固定地址 INITRD_LOAD_ADDR (0x48000000) */
 +    if (storage_read(storage, offset + ksize, (void *)(uintptr_t)INITRD_LOAD_ADDR, isize)) return -12;
++    /* 将最终确定的内核入口、内核大小、initrd 大小回传给 boot_main，返回 0 表示装载成功 */
 +    *kernel_entry = entry; *kernel_size = ksize; *initrd_size = isize; return 0;
-@@ -82,0 +168,13 @@
++}
 +
++/* [第 4 层对外总入口] 由 boot_main 调用，负责根据是否开启签名验证来装载 Bundle */
 +int bundle_load(const struct image_storage *storage, uint64_t *kernel_entry, uint64_t *kernel_size, uint64_t *initrd_size)
 +{
++/* 若编译期开启 -DBOOT_REQUIRE_SIGNATURE：走“先验签剥壳，再解包”安全路径 */
 +#ifdef BOOT_REQUIRE_SIGNATURE
++    /* 声明 auth.c 提供的验签函数 */
 +    extern int authenticate_bundle(const struct image_storage *, struct image_storage *);
++    /* 用于接收验签剥掉 120 字节 A64SIG2\0 签名头后的内层存储窗口 */
 +    struct image_storage inner;
++    /* 执行 Ed25519 + SHA-256 验签，失败（-20/-21/-22）直接拒载 */
 +    int rc = authenticate_bundle(storage, &inner);
 +    if (rc) return rc;
++    /* 验签通过后，从内层窗口 inner 解包 v1 Bundle 并搬运 Kernel 与 Initrd */
 +    return bundle_load_v1(&inner, kernel_entry, kernel_size, initrd_size);
++/* 若未开启强制签名：直接把输入窗口当 v1 Bundle 解包并搬运 */
 +#else
 +    return bundle_load_v1(storage, kernel_entry, kernel_size, initrd_size);
 +#endif
